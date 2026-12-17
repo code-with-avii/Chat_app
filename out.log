@@ -1,0 +1,5 @@
+✓ Running next.config.ts took 59ms
+> Server ready on http://localhost:3000
+> Connected to MongoDB.
+ GET / 200 in 3.1s (next.js: 2.7s, proxy.ts: 67ms, application-code: 364ms)
+ GET /login 200 in 1031ms (next.js: 876ms, proxy.ts: 11ms, application-code: 145ms)
