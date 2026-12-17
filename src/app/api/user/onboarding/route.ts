@@ -1,12 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { headers } from "next/headers";
 import { z } from "zod";
+import mongoose from "mongoose";
 import { auth } from "@/lib/auth";
 import { getSession } from "@/lib/session";
 import { connectToDatabase } from "@/lib/db";
-import { Invite } from "@/server/models/Invite";
-import { getOrCreateDirect } from "@/server/services/conversation.service";
-import mongoose from "mongoose";
+import { logger } from "@/lib/logger";
+import { acceptPendingInvitesForUser } from "@/server/services/invite.service";
+
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const onboardingSchema = z.object({
   name: z
@@ -17,6 +20,13 @@ const onboardingSchema = z.object({
   image: z
     .string()
     .url("Invalid image URL")
+    .optional()
+    .nullable()
+    .or(z.literal("")),
+  inviteToken: z
+    .string()
+    .trim()
+    .regex(/^[a-f0-9]{32,128}$/i)
     .optional()
     .nullable()
     .or(z.literal("")),
@@ -32,7 +42,12 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const parsed = onboardingSchema.parse(body);
     const name = parsed.name.trim();
-    const image = parsed.image && parsed.image.trim() !== "" ? parsed.image.trim() : null;
+    const image =
+      parsed.image && parsed.image.trim() !== "" ? parsed.image.trim() : null;
+    const inviteToken =
+      parsed.inviteToken && parsed.inviteToken.trim() !== ""
+        ? parsed.inviteToken.trim()
+        : undefined;
 
     const reqHeaders = await headers();
 
@@ -47,7 +62,10 @@ export async function POST(request: NextRequest) {
         },
       });
     } catch (authErr) {
-      console.warn("Better Auth updateUser warning:", authErr);
+      logger.warn(
+        { userId: session.user.id, error: (authErr as Error).message },
+        "Better Auth updateUser warning during onboarding"
+      );
     }
 
     // 2. Direct MongoDB update to ensure document consistency
@@ -62,7 +80,9 @@ export async function POST(request: NextRequest) {
       await db.collection("user").updateOne(
         {
           $or: [
-            ...(objectId ? [{ _id: objectId }] : [{ _id: userId as unknown as mongoose.Types.ObjectId }]),
+            ...(objectId
+              ? [{ _id: objectId }]
+              : [{ _id: userId as unknown as mongoose.Types.ObjectId }]),
             { id: userId },
           ],
         },
@@ -76,73 +96,25 @@ export async function POST(request: NextRequest) {
         }
       );
 
-      // Check for pending invites sent to this user's email
-      const userEmail = session.user.email?.toLowerCase();
-      if (userEmail) {
-        try {
-          const pendingInvites = await Invite.find({
-            value: userEmail,
-            status: "pending",
-          }).exec();
-
-          for (const inv of pendingInvites) {
-            try {
-              const convResult = await getOrCreateDirect({
-                userId: inv.inviterId,
-                otherId: session.user.id,
-              });
-
-              inv.status = "accepted";
-              await inv.save();
-
-              if (globalThis.io) {
-                const io = globalThis.io;
-                const convIdStr = convResult._id.toString();
-                const convRoom = `conv:${convIdStr}`;
-                io.in(`user:${inv.inviterId}`).socketsJoin(convRoom);
-                io.in(`user:${session.user.id}`).socketsJoin(convRoom);
-
-                const payload = {
-                  _id: convIdStr,
-                  members: convResult.members,
-                  isGroup: false,
-                  name: convResult.name,
-                  directKey: convResult.directKey,
-                  lastMessage: null,
-                  unreadCounts:
-                    convResult.unreadCounts instanceof Map
-                      ? Object.fromEntries(convResult.unreadCounts)
-                      : convResult.unreadCounts || {},
-                  memberUsers: convResult.memberUsers,
-                  unreadCount: 0,
-                  createdAt: convResult.createdAt.toISOString(),
-                  updatedAt: convResult.updatedAt.toISOString(),
-                };
-
-                io.to(`user:${inv.inviterId}`).emit("conversation:created", payload);
-                io.to(`user:${session.user.id}`).emit("conversation:created", payload);
-                io.to(`user:${inv.inviterId}`).emit("conversation:new", payload);
-                io.to(`user:${session.user.id}`).emit("conversation:new", payload);
-              }
-            } catch (singleInviteErr) {
-              console.warn("Failed to accept pending invite:", singleInviteErr);
-            }
-          }
-        } catch (inviteSearchErr) {
-          console.warn("Error looking up pending invites:", inviteSearchErr);
-        }
-      }
+      // 3. Accept eligible pending email, phone, and ref-token invites
+      await acceptPendingInvitesForUser({
+        userId: session.user.id,
+        inviteToken,
+      });
     }
 
-    return NextResponse.json({
-      success: true,
-      user: {
-        ...session.user,
-        name,
-        image,
-        onboarded: true,
+    return NextResponse.json(
+      {
+        success: true,
+        user: {
+          ...session.user,
+          name,
+          image,
+          onboarded: true,
+        },
       },
-    });
+      { headers: { "Cache-Control": "private, no-store, max-age=0" } }
+    );
   } catch (err: unknown) {
     if (err instanceof z.ZodError) {
       return NextResponse.json(
@@ -150,9 +122,9 @@ export async function POST(request: NextRequest) {
         { status: 400 }
       );
     }
-    const error = err as { message?: string };
+    logger.error({ error: (err as Error).message }, "Failed to complete onboarding");
     return NextResponse.json(
-      { error: error.message || "Failed to complete onboarding" },
+      { error: "Failed to complete onboarding" },
       { status: 500 }
     );
   }

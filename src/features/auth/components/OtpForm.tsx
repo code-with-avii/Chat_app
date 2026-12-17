@@ -6,6 +6,11 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { toast } from "sonner";
 import { ArrowLeft, Loader2 } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
+import {
+  getInviteRef,
+  isValidInviteRefToken,
+  saveInviteRef,
+} from "@/features/auth/invite-ref";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Button } from "@/components/ui/button";
 
@@ -14,6 +19,13 @@ export function OtpForm() {
   const searchParams = useSearchParams();
   const email = searchParams.get("email") || "";
   const next = searchParams.get("next");
+  const refFromUrl = searchParams.get("ref");
+
+  React.useEffect(() => {
+    if (isValidInviteRefToken(refFromUrl)) {
+      saveInviteRef(refFromUrl);
+    }
+  }, [refFromUrl]);
 
   const [otp, setOtp] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
@@ -63,14 +75,25 @@ export function OtpForm() {
         // Check if user is already onboarded
         const sessionRes = await authClient.getSession();
         const user = sessionRes?.data?.user as { onboarded?: boolean } | undefined;
+        const activeRef = isValidInviteRefToken(refFromUrl)
+          ? refFromUrl
+          : getInviteRef();
 
         if (user && user.onboarded === true) {
+          if (activeRef) {
+            await fetch("/api/invites/accept", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ token: activeRef }),
+            }).catch(() => undefined);
+          }
           router.push(safeNext || "/chat");
         } else {
-          const nextUrl = safeNext
-            ? `/onboarding?next=${encodeURIComponent(safeNext)}`
-            : "/onboarding";
-          router.push(nextUrl);
+          const onboardingParams = new URLSearchParams();
+          if (safeNext) onboardingParams.set("next", safeNext);
+          if (activeRef) onboardingParams.set("ref", activeRef);
+          const qs = onboardingParams.toString();
+          router.push(qs ? `/onboarding?${qs}` : "/onboarding");
         }
         router.refresh();
       } catch (err: unknown) {
@@ -79,7 +102,7 @@ export function OtpForm() {
         setIsVerifying(false);
       }
     },
-    [email, router, safeNext, setError, setIsVerifying]
+    [email, refFromUrl, router, safeNext, setError, setIsVerifying]
   );
 
   const handleOtpChange = (value: string) => {

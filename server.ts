@@ -2,15 +2,12 @@ import "./src/lib/env";
 import { createServer } from "node:http";
 import next from "next";
 import { Server as SocketIOServer } from "socket.io";
+import { getAllowedOrigins } from "./src/lib/env";
 import { connectToDatabase } from "./src/lib/db";
 import { ensureDatabaseIndexes } from "./src/server/models/indexes";
 import { attachRedisAdapter, registerSocket } from "./src/server/sockets";
 import { createGracefulShutdown } from "./src/server/shutdown";
 import { logger } from "./src/lib/logger";
-
-declare global {
-  var io: SocketIOServer | undefined;
-}
 
 const dev = process.env.NODE_ENV !== "production";
 const hostname = process.env.HOSTNAME || "localhost";
@@ -27,18 +24,22 @@ async function main() {
       handle(req, res);
     });
 
+    const allowedOrigins = new Set(getAllowedOrigins());
     const io = new SocketIOServer(httpServer, {
       path: "/api/socket/io",
       addTrailingSlash: false,
       cors: {
-        origin: process.env.NEXT_PUBLIC_APP_URL || `http://${hostname}:${port}`,
+        origin: (origin, callback) => {
+          if (!origin || allowedOrigins.has(origin)) {
+            callback(null, true);
+            return;
+          }
+          callback(new Error("CORS origin not allowed"));
+        },
         methods: ["GET", "POST"],
         credentials: true,
       },
     });
-
-    // Expose io on globalThis for Next.js route handlers
-    globalThis.io = io;
 
     // Attach @socket.io/redis-adapter when REDIS_URL is configured, else in-memory
     await attachRedisAdapter(io);

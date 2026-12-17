@@ -1,6 +1,7 @@
 import type { Socket } from "socket.io";
 import { fromNodeHeaders } from "better-auth/node";
 import { auth } from "@/lib/auth";
+import { verifySocketToken } from "@/server/realtime/socket-token";
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
@@ -20,6 +21,27 @@ export async function authSocketMiddleware(
   next: (err?: Error) => void
 ) {
   try {
+    const handshakeAuth = socket.handshake.auth as { token?: unknown } | undefined;
+    const rawToken =
+      typeof handshakeAuth?.token === "string"
+        ? handshakeAuth.token.trim()
+        : "";
+
+    // 1. Cross-origin signed socket token path (Vercel web -> separate realtime server)
+    if (rawToken) {
+      const verified = verifySocketToken(rawToken);
+      socket.data.user = {
+        id: verified.user.id,
+        name: verified.user.name,
+        email: verified.user.email,
+        image: verified.user.image ?? null,
+        username: verified.user.username ?? null,
+      };
+      socket.data.session = verified.session;
+      return next();
+    }
+
+    // 2. Same-origin Better Auth cookie session fallback (local monolith / tests)
     const rawHeaders = socket.handshake.headers;
     const headers = fromNodeHeaders(rawHeaders);
 
@@ -28,10 +50,11 @@ export async function authSocketMiddleware(
     });
 
     if (!session?.user) {
-      return next(new Error("Unauthorized: Invalid or missing session cookie"));
+      return next(
+        new Error("Unauthorized: Invalid or missing socket token or session cookie")
+      );
     }
 
-    // Attach validated user and session onto socket.data
     socket.data.user = {
       id: session.user.id,
       name: session.user.name,
@@ -49,6 +72,8 @@ export async function authSocketMiddleware(
     return next();
   } catch (error: unknown) {
     const err = error as { message?: string };
-    return next(new Error(err.message || "Authentication error in Socket.IO handshake"));
+    return next(
+      new Error(err.message || "Authentication error in Socket.IO handshake")
+    );
   }
 }

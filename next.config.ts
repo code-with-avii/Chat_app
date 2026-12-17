@@ -1,4 +1,29 @@
 import type { NextConfig } from "next";
+import bundleAnalyzer from "@next/bundle-analyzer";
+
+function buildConnectSrc(): string {
+  const sources = new Set<string>([
+    "'self'",
+    "https://api.cloudinary.com",
+    "https://res.cloudinary.com",
+    "wss:",
+    "ws:",
+  ]);
+
+  const realtimeUrl = process.env.NEXT_PUBLIC_REALTIME_URL?.trim();
+  if (realtimeUrl) {
+    try {
+      const parsed = new URL(realtimeUrl);
+      sources.add(parsed.origin);
+      const wsProtocol = parsed.protocol === "https:" ? "wss:" : "ws:";
+      sources.add(`${wsProtocol}//${parsed.host}`);
+    } catch {
+      // Invalid NEXT_PUBLIC_REALTIME_URL will be caught by src/lib/env.ts validation
+    }
+  }
+
+  return Array.from(sources).join(" ");
+}
 
 const cspHeader = `
   default-src 'self';
@@ -6,7 +31,7 @@ const cspHeader = `
   style-src 'self' 'unsafe-inline';
   img-src 'self' blob: data: https://res.cloudinary.com;
   font-src 'self' data:;
-  connect-src 'self' https://api.cloudinary.com https://res.cloudinary.com wss: ws:;
+  connect-src ${buildConnectSrc()};
   frame-ancestors 'none';
   object-src 'none';
   base-uri 'self';
@@ -15,6 +40,8 @@ const cspHeader = `
   .trim();
 
 const nextConfig: NextConfig = {
+  poweredByHeader: false,
+  serverExternalPackages: ["mongoose", "mongodb", "pino", "ioredis"],
   images: {
     remotePatterns: [
       {
@@ -26,6 +53,15 @@ const nextConfig: NextConfig = {
   },
   async headers() {
     return [
+      {
+        source: "/api/:path*",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "private, no-store, max-age=0",
+          },
+        ],
+      },
       {
         source: "/:path*",
         headers: [
@@ -51,4 +87,9 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+const withBundleAnalyzer = bundleAnalyzer({
+  enabled: process.env.ANALYZE === "true",
+  openAnalyzer: false,
+});
+
+export default withBundleAnalyzer(nextConfig);

@@ -11,63 +11,36 @@ import {
   createGroupConversation,
   type ConversationWithMembers,
 } from "@/server/services/conversation.service";
-import type { ConversationPayload } from "@/types/socket-events";
+import { acceptPendingInvitesForUser } from "@/server/services/invite.service";
+import {
+  joinUsersToRoom,
+  publishToUsers,
+  serializeConversationPayload,
+} from "@/server/realtime/publisher";
 
 import {
   createConversationBodySchema,
   defaultDirectBodySchema,
 } from "@/server/schemas/conversation.schemas";
 
-function notifyNewConversation(
+export const runtime = "nodejs";
+export const maxDuration = 30;
+
+async function notifyNewConversation(
   conv: ConversationWithMembers & { isNew?: boolean },
   creatorId: string
-) {
-  if (!globalThis.io) return;
-  const io = globalThis.io;
+): Promise<void> {
   const convIdStr = conv._id.toString();
   const convRoom = `conv:${convIdStr}`;
+  const payload = serializeConversationPayload(conv);
 
-  const payload: ConversationPayload = {
-    _id: convIdStr,
-    members: conv.members,
-    isGroup: conv.isGroup,
-    name: conv.name,
-    directKey: conv.directKey,
-    lastMessage: conv.lastMessage
-      ? {
-          text: conv.lastMessage.text,
-          imageUrl: conv.lastMessage.imageUrl,
-          sender: conv.lastMessage.sender,
-          createdAt: conv.lastMessage.createdAt.toISOString(),
-        }
-      : null,
-    unreadCounts:
-      conv.unreadCounts instanceof Map
-        ? Object.fromEntries(conv.unreadCounts)
-        : conv.unreadCounts || {},
-    memberUsers: conv.memberUsers,
-    unreadCount: 0,
-    createdAt: conv.createdAt.toISOString(),
-    updatedAt: conv.updatedAt.toISOString(),
-  };
+  await joinUsersToRoom(conv.members, convRoom);
 
-  // Both users' sockets join the conversation room
-  for (const memberId of conv.members) {
-    io.in(`user:${memberId}`).socketsJoin(convRoom);
-  }
+  const recipients =
+    !conv.isGroup && conv.isNew && !conv.lastMessage ? [creatorId] : conv.members;
 
-  // Emit conversation:created / conversation:new:
-  // If newly created direct conversation without messages, emit ONLY to creator (no empty chats for recipient)
-  // Recipient receives conversation:created when first message is sent!
-  if (!conv.isGroup && conv.isNew && !conv.lastMessage) {
-    io.to(`user:${creatorId}`).emit("conversation:created", payload);
-    io.to(`user:${creatorId}`).emit("conversation:new", payload);
-  } else {
-    for (const memberId of conv.members) {
-      io.to(`user:${memberId}`).emit("conversation:created", payload);
-      io.to(`user:${memberId}`).emit("conversation:new", payload);
-    }
-  }
+  await publishToUsers(recipients, "conversation:created", payload);
+  await publishToUsers(recipients, "conversation:new", payload);
 }
 
 export async function GET(request: NextRequest) {
@@ -85,7 +58,7 @@ export async function GET(request: NextRequest) {
       const trimmed = query.trim();
       if (!trimmed) {
         return NextResponse.json([], {
-          headers: { "Cache-Control": "no-store, max-age=0" },
+          headers: { "Cache-Control": "private, no-store, max-age=0" },
         });
       }
 
@@ -95,15 +68,18 @@ export async function GET(request: NextRequest) {
       });
 
       return NextResponse.json(users, {
-        headers: { "Cache-Control": "no-store, max-age=0" },
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
       });
     }
+
+    // Ensure any verified pending email/phone invites are accepted idempotently
+    await acceptPendingInvitesForUser({ userId: session.user.id });
 
     // Default: list all conversations for current user
     const conversations = await listConversations({ userId: session.user.id });
 
     return NextResponse.json(conversations, {
-      headers: { "Cache-Control": "no-store, max-age=0" },
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
     });
   } catch (error: unknown) {
     const err = error as { message?: string };
@@ -148,11 +124,11 @@ export async function POST(request: NextRequest) {
         otherId: targetUserId,
       });
 
-      notifyNewConversation(conversation, session.user.id);
+      await notifyNewConversation(conversation, session.user.id);
 
       return NextResponse.json(conversation, {
         status: conversation.isNew ? 201 : 200,
-        headers: { "Cache-Control": "no-store" },
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
       });
     }
 
@@ -174,11 +150,11 @@ export async function POST(request: NextRequest) {
         otherId: targetUserId,
       });
 
-      notifyNewConversation(conversation, session.user.id);
+      await notifyNewConversation(conversation, session.user.id);
 
       return NextResponse.json(conversation, {
         status: conversation.isNew ? 201 : 200,
-        headers: { "Cache-Control": "no-store" },
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
       });
     }
 
@@ -188,11 +164,11 @@ export async function POST(request: NextRequest) {
       memberIds: body.memberIds,
     });
 
-    notifyNewConversation(groupConversation, session.user.id);
+    await notifyNewConversation(groupConversation, session.user.id);
 
     return NextResponse.json(groupConversation, {
       status: 201,
-      headers: { "Cache-Control": "no-store" },
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
     });
   } catch (error: unknown) {
     const err = error as { message?: string };

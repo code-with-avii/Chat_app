@@ -6,6 +6,9 @@ import { getRedisClient } from "@/lib/redis";
 type DependencyStatus = "connected" | "disconnected";
 type RedisHealthStatus = "connected" | "disconnected" | "disabled";
 
+export const runtime = "nodejs";
+export const maxDuration = 10;
+
 async function withTimeout<T>(promise: Promise<T>, timeoutMs = 2000): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

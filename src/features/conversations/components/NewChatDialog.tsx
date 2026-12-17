@@ -13,6 +13,8 @@ import {
   Copy,
   UserPlus,
   ArrowRight,
+  ExternalLink,
+  Share2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { useAppDispatch } from "@/store/hooks";
@@ -22,6 +24,7 @@ import {
   searchUsersApi,
   lookupUserApi,
   createInviteApi,
+  type CreateInviteResponse,
   type LookupResult,
 } from "@/features/conversations/api";
 import type { UserSummary } from "@/server/services/conversation.service";
@@ -54,6 +57,8 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
   const [selectedUserIds, setSelectedUserIds] = React.useState<string[]>([]);
   const [isSearching, setIsSearching] = React.useState(false);
   const [isSubmitting, setIsSubmitting] = React.useState(false);
+  const [createdPhoneInvite, setCreatedPhoneInvite] =
+    React.useState<CreateInviteResponse | null>(null);
 
   const dispatch = useAppDispatch();
   const router = useRouter();
@@ -70,25 +75,59 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
       setIsGroupMode(false);
       setIsSearching(false);
       setIsSubmitting(false);
+      setCreatedPhoneInvite(null);
     }
   };
 
-  // Debounced input processing (250 ms) with AbortController for canceling stale requests
-  React.useEffect(() => {
-    const trimmed = searchQuery.trim();
-
+  const handleSearchInputChange = (nextValue: string) => {
+    setSearchQuery(nextValue);
+    setCreatedPhoneInvite(null);
+    const trimmed = nextValue.trim();
     if (!trimmed) {
       setSearchResults([]);
       setLookupResult(null);
       setIsSearching(false);
       return;
     }
+    const classification = classifyQuery(trimmed);
+    const hasAt = trimmed.includes("@");
+    const digitCount = (trimmed.match(/\d/g) || []).length;
+    const isLikelyPhone = /^[\d+()\s-]+$/.test(trimmed);
+    if (
+      !isGroupMode &&
+      ((hasAt && classification.type !== "email") ||
+        (isLikelyPhone && digitCount < 10))
+    ) {
+      setSearchResults([]);
+      setLookupResult(null);
+      setIsSearching(false);
+    }
+  };
+
+  // Debounced input processing (250 ms) with AbortController for canceling stale requests
+  React.useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    const classification = classifyQuery(trimmed);
+    const hasAt = trimmed.includes("@");
+    const digitCount = (trimmed.match(/\d/g) || []).length;
+    const isLikelyPhone = /^[\d+()\s-]+$/.test(trimmed);
+
+    if (!isGroupMode) {
+      if (hasAt && classification.type !== "email") {
+        return;
+      }
+      if (isLikelyPhone && digitCount < 10) {
+        return;
+      }
+    }
 
     const controller = new AbortController();
 
     const timer = setTimeout(async () => {
-      const classification = classifyQuery(trimmed);
-
       // In group mode: always query user directory by name / email query
       if (isGroupMode) {
         setIsSearching(true);
@@ -106,27 +145,6 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
             setIsSearching(false);
           }
         }
-        return;
-      }
-
-      // In direct chat mode: check format completeness first
-      const hasAt = trimmed.includes("@");
-      const digitCount = (trimmed.match(/\d/g) || []).length;
-      const isLikelyPhone = /^[\d+()\s-]+$/.test(trimmed);
-
-      // Incomplete email format: wait for full email, do not call server, avoid results flicker
-      if (hasAt && classification.type !== "email") {
-        setSearchResults([]);
-        setLookupResult(null);
-        setIsSearching(false);
-        return;
-      }
-
-      // Incomplete phone number (< 10 digits): wait for full number, avoid flicker
-      if (isLikelyPhone && digitCount < 10) {
-        setSearchResults([]);
-        setLookupResult(null);
-        setIsSearching(false);
         return;
       }
 
@@ -243,24 +261,43 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
     );
   };
 
-  // Send or copy invite
+  // Send or prepare share/WhatsApp invite
   const handleSendInvite = async (channel: "email" | "phone", value: string) => {
     if (isSubmitting) return;
     setIsSubmitting(true);
     try {
       const res = await createInviteApi(channel, value);
       if (channel === "email") {
-        toast.success(`Invitation sent to ${value}`);
+        toast.success(`Invitation sent to ${res.value}`);
+        handleOpenChange(false);
       } else {
-        await navigator.clipboard.writeText(res.inviteLink);
-        toast.success("Invite link copied to clipboard!");
+        setCreatedPhoneInvite(res);
+        try {
+          await navigator.clipboard.writeText(res.inviteLink);
+          toast.success("Invite link created and copied! Share it on WhatsApp or any app.");
+        } catch {
+          toast.success("Invite link ready to share!");
+        }
       }
-      handleOpenChange(false);
     } catch (err: unknown) {
-      const msg = (err as { message?: string }).message || "Failed to send invitation";
-      toast.error(msg);
+      const e = err as { message?: string; alreadyRegistered?: boolean };
+      toast.error(e.message || "Failed to send invitation");
+      if (e.alreadyRegistered) {
+        const refreshed = await lookupUserApi(value).catch(() => null);
+        if (refreshed) setLookupResult(refreshed);
+      }
     } finally {
       setIsSubmitting(false);
+    }
+  };
+
+  const handleCopyPhoneLink = async () => {
+    if (!createdPhoneInvite) return;
+    try {
+      await navigator.clipboard.writeText(createdPhoneInvite.inviteLink);
+      toast.success("Invite link copied to clipboard!");
+    } catch {
+      toast.error("Unable to copy to clipboard");
     }
   };
 
@@ -327,7 +364,7 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                   placeholder="Search people to add..."
                   className="pl-9"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => handleSearchInputChange(e.target.value)}
                   disabled={isSubmitting}
                 />
               </div>
@@ -429,7 +466,7 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                 placeholder="Search by name, email or phone number"
                 className="pl-9"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => handleSearchInputChange(e.target.value)}
                 disabled={isSubmitting}
                 autoFocus
               />
@@ -480,6 +517,15 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                     </div>
                   </button>
                 </div>
+              ) : lookupResult && !lookupResult.found && lookupResult.isSelf ? (
+                <div className="flex flex-col items-center justify-center h-full py-10 px-4 text-center text-muted-foreground">
+                  <p className="text-xs font-medium text-foreground">
+                    That&apos;s your own contact info
+                  </p>
+                  <p className="text-xs mt-1">
+                    Enter someone else&apos;s email address or mobile number to start a chat.
+                  </p>
+                </div>
               ) : lookupResult && !lookupResult.found && lookupResult.inviteable ? (
                 <div className="flex flex-col items-center justify-center py-8 px-4 text-center">
                   <div className="size-12 rounded-full bg-muted flex items-center justify-center mb-3 text-muted-foreground">
@@ -491,7 +537,7 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                   <p className="text-xs text-muted-foreground mt-1 mb-4 max-w-xs">
                     {lookupResult.channel === "email"
                       ? "This email is not yet registered on Relay. Send them an invite to chat."
-                      : "This phone number is not registered on Relay. Share an invitation link to start talking."}
+                      : "This mobile number is not registered on Relay. Create an invite link to share via WhatsApp or copy."}
                   </p>
 
                   {lookupResult.channel === "email" ? (
@@ -506,6 +552,30 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                       <Mail className="size-4" />
                       {isSubmitting ? "Sending Invite..." : "Invite via Email"}
                     </Button>
+                  ) : createdPhoneInvite ? (
+                    <div className="flex flex-col sm:flex-row items-center gap-2">
+                      {createdPhoneInvite.whatsappUrl && (
+                        <a
+                          href={createdPhoneInvite.whatsappUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center justify-center gap-2 h-9 px-4 rounded-lg bg-[#25D366] hover:bg-[#1EBE5D] text-white text-xs font-semibold transition-colors"
+                        >
+                          <ExternalLink className="size-3.5" />
+                          Share on WhatsApp
+                        </a>
+                      )}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleCopyPhoneLink}
+                        className="gap-2"
+                      >
+                        <Copy className="size-3.5" />
+                        Copy Invite Link
+                      </Button>
+                    </div>
                   ) : (
                     <Button
                       type="button"
@@ -516,8 +586,8 @@ export function NewChatDialog({ currentUserId, trigger }: NewChatDialogProps) {
                       }
                       className="gap-2"
                     >
-                      <Copy className="size-4" />
-                      {isSubmitting ? "Creating link..." : "Copy invite link"}
+                      <Share2 className="size-4" />
+                      {isSubmitting ? "Creating link..." : "Invite via WhatsApp / Share Link"}
                     </Button>
                   )}
                 </div>

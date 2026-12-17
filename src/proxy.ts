@@ -30,7 +30,12 @@ export function proxy(request: NextRequest) {
 
   // Signed-in users should not see login/verify/register or landing page
   if (isAuthenticated && (isGuestOnlyRoute || pathname === "/")) {
-    return NextResponse.redirect(new URL("/chat", request.url));
+    const targetUrl = new URL("/chat", request.url);
+    const refToken = request.nextUrl.searchParams.get("ref");
+    if (refToken && /^[a-f0-9]{32,128}$/i.test(refToken)) {
+      targetUrl.searchParams.set("ref", refToken);
+    }
+    return NextResponse.redirect(targetUrl);
   }
 
   // Public landing page always accessible for unauthenticated

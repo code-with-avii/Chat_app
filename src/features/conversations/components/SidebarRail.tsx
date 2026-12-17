@@ -3,14 +3,19 @@
 
 import * as React from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { MessageSquare, Users } from "lucide-react";
 import { useAppSelector } from "@/store/hooks";
 import { selectSortedConversations } from "@/features/conversations/conversationsSlice";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { UserMenu } from "./UserMenu";
-import { NewChatDialog } from "./NewChatDialog";
 import { cn } from "@/lib/utils";
+
+const NewChatDialog = dynamic(
+  () => import("./NewChatDialog").then((mod) => mod.NewChatDialog),
+  { ssr: false }
+);
 
 interface SidebarRailProps {
   sessionUser: {

@@ -3,10 +3,12 @@
 
 import * as React from "react";
 import { useRouter } from "next/navigation";
-import { LogOut } from "lucide-react";
+import { LogOut, Phone, Loader2, CheckCircle2 } from "lucide-react";
+import { toast } from "sonner";
 import { authClient } from "@/lib/auth-client";
 import { useAppDispatch } from "@/store/hooks";
 import { socketDisconnect } from "@/store/socketMiddleware";
+import { fetchConversationsThunk } from "@/features/conversations/conversationsSlice";
 import { resetStore } from "@/store";
 import {
   DropdownMenu,
@@ -17,6 +19,15 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 
 interface UserMenuProps {
@@ -34,6 +45,67 @@ export function UserMenu({ user, compact = false }: UserMenuProps) {
   const router = useRouter();
   const dispatch = useAppDispatch();
   const [isLoggingOut, setIsLoggingOut] = React.useState(false);
+  const [phoneDialogOpen, setPhoneDialogOpen] = React.useState(false);
+  const [phoneInput, setPhoneInput] = React.useState("");
+  const [phoneCode, setPhoneCode] = React.useState("");
+  const [codeSent, setCodeSent] = React.useState(false);
+  const [verifiedPhone, setVerifiedPhone] = React.useState<string | null>(null);
+  const [isPhoneBusy, setIsPhoneBusy] = React.useState(false);
+
+  const handleRequestPhoneOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phoneInput.trim() || isPhoneBusy) return;
+    setIsPhoneBusy(true);
+    try {
+      const res = await fetch("/api/user/phone/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: phoneInput.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to send verification code");
+      }
+      setPhoneInput(data.phone);
+      setCodeSent(true);
+      toast.success("Verification code sent to your email!");
+    } catch (err: unknown) {
+      toast.error((err as Error).message || "Failed to send code");
+    } finally {
+      setIsPhoneBusy(false);
+    }
+  };
+
+  const handleConfirmPhoneOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!phoneInput.trim() || phoneCode.trim().length !== 6 || isPhoneBusy) return;
+    setIsPhoneBusy(true);
+    try {
+      const res = await fetch("/api/user/phone/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: phoneInput.trim(),
+          code: phoneCode.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Invalid verification code");
+      }
+      setVerifiedPhone(data.phone);
+      setCodeSent(false);
+      setPhoneCode("");
+      if (data.acceptedInvitesCount > 0) {
+        dispatch(fetchConversationsThunk());
+      }
+      toast.success("Mobile number verified!");
+    } catch (err: unknown) {
+      toast.error((err as Error).message || "Verification failed");
+    } finally {
+      setIsPhoneBusy(false);
+    }
+  };
 
   const handleSignOut = async () => {
     if (isLoggingOut) return;
@@ -126,6 +198,16 @@ export function UserMenu({ user, compact = false }: UserMenuProps) {
         <DropdownMenuSeparator />
 
         <DropdownMenuItem
+          onClick={() => setPhoneDialogOpen(true)}
+          className="cursor-pointer rounded-lg text-xs font-medium"
+        >
+          <Phone className="mr-2 size-3.5" />
+          <span>Verify mobile number</span>
+        </DropdownMenuItem>
+
+        <DropdownMenuSeparator />
+
+        <DropdownMenuItem
           onClick={handleSignOut}
           disabled={isLoggingOut}
           className="text-destructive focus:text-destructive cursor-pointer rounded-lg text-xs font-medium"
@@ -134,6 +216,81 @@ export function UserMenu({ user, compact = false }: UserMenuProps) {
           <span>{isLoggingOut ? "Signing out..." : "Sign out"}</span>
         </DropdownMenuItem>
       </DropdownMenuContent>
+
+      <Dialog open={phoneDialogOpen} onOpenChange={setPhoneDialogOpen}>
+        <DialogContent className="sm:max-w-sm">
+          <DialogHeader>
+            <DialogTitle>Mobile Number Verification</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-4">
+            <p className="text-xs text-muted-foreground">
+              Verify your mobile number so friends with your number can find you on Relay and pending phone invites connect automatically.
+            </p>
+
+            {verifiedPhone && (
+              <div className="flex items-center gap-2 rounded-lg bg-[#1FB57A]/10 px-3 py-2 text-xs text-[#1FB57A] font-medium">
+                <CheckCircle2 className="size-4 shrink-0" />
+                <span>Verified: {verifiedPhone}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleRequestPhoneOtp} className="space-y-2">
+              <Label htmlFor="settings-phone" className="text-xs">
+                Mobile number
+              </Label>
+              <div className="flex gap-2">
+                <Input
+                  id="settings-phone"
+                  type="tel"
+                  placeholder="+1 415 555 2671"
+                  value={phoneInput}
+                  onChange={(e) => setPhoneInput(e.target.value)}
+                  disabled={isPhoneBusy}
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  disabled={isPhoneBusy || !phoneInput.trim()}
+                >
+                  {isPhoneBusy ? (
+                    <Loader2 className="size-4 animate-spin" />
+                  ) : codeSent ? (
+                    "Resend"
+                  ) : (
+                    "Send code"
+                  )}
+                </Button>
+              </div>
+            </form>
+
+            {codeSent && (
+              <form onSubmit={handleConfirmPhoneOtp} className="space-y-2">
+                <Label htmlFor="settings-phone-otp" className="text-xs">
+                  6-digit verification code
+                </Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="settings-phone-otp"
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    placeholder="123456"
+                    value={phoneCode}
+                    onChange={(e) => setPhoneCode(e.target.value)}
+                    disabled={isPhoneBusy}
+                  />
+                  <Button
+                    type="submit"
+                    disabled={isPhoneBusy || phoneCode.trim().length !== 6}
+                  >
+                    Verify
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
     </DropdownMenu>
   );
 }

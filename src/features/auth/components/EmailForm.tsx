@@ -8,6 +8,7 @@ import * as z from "zod";
 import { toast } from "sonner";
 import { Mail, Loader2, ArrowRight } from "lucide-react";
 import { authClient } from "@/lib/auth-client";
+import { isValidInviteRefToken, saveInviteRef } from "@/features/auth/invite-ref";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -27,6 +28,13 @@ export function EmailForm() {
   const searchParams = useSearchParams();
   const [isPending, startTransition] = React.useTransition();
   const next = searchParams.get("next");
+  const refToken = searchParams.get("ref");
+
+  React.useEffect(() => {
+    if (isValidInviteRefToken(refToken)) {
+      saveInviteRef(refToken);
+    }
+  }, [refToken]);
 
   const {
     register,
@@ -59,7 +67,10 @@ export function EmailForm() {
         const nextParam = next && next.startsWith("/") && !next.startsWith("//")
           ? `&next=${encodeURIComponent(next)}`
           : "";
-        router.push(`/verify?email=${encodeURIComponent(email)}${nextParam}`);
+        const refParam = isValidInviteRefToken(refToken)
+          ? `&ref=${encodeURIComponent(refToken)}`
+          : "";
+        router.push(`/verify?email=${encodeURIComponent(email)}${nextParam}${refParam}`);
       } catch (err: unknown) {
         const error = err as { message?: string };
         toast.error(error.message || "An unexpected error occurred while sending the code.");

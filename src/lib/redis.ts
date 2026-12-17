@@ -1,5 +1,7 @@
+import "server-only";
 import Redis from "ioredis";
 import { logger } from "@/lib/logger";
+import { isNextBuildPhase } from "@/lib/env";
 
 interface RedisCache {
   client: Redis | null;
@@ -34,6 +36,21 @@ export function getRedisUrl(): string | null {
  */
 export function isRedisConfigured(): boolean {
   return getRedisUrl() !== null;
+}
+
+/**
+ * Fails fast in NODE_ENV=production runtime (outside Next build phase) if REDIS_URL is missing.
+ */
+export function assertRedisConfiguredInProduction(feature: string): void {
+  if (
+    process.env.NODE_ENV === "production" &&
+    !isNextBuildPhase() &&
+    !isRedisConfigured()
+  ) {
+    throw new Error(
+      `REDIS_URL is required in production for ${feature}. Refusing to fall back to per-instance in-memory state.`
+    );
+  }
 }
 
 function createClientInstance(url: string, role: string): Redis {

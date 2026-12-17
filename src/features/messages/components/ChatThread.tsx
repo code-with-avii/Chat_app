@@ -3,6 +3,7 @@
 
 import * as React from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ArrowLeft, ChevronDown, MessageSquare, Phone, Video, PanelRight, Users } from "lucide-react";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
@@ -34,7 +35,10 @@ import { useInfiniteMessages } from "../hooks/useInfiniteMessages";
 import { formatMessageDateLabel } from "./MessageList";
 import { MessageBubble } from "./MessageBubble";
 import { MessageInput } from "./MessageInput";
-import { ConversationInfoPanel } from "./ConversationInfoPanel";
+const ConversationInfoPanel = dynamic(
+  () => import("./ConversationInfoPanel").then((mod) => mod.ConversationInfoPanel),
+  { ssr: false, loading: () => null }
+);
 import { OnlineDot } from "@/features/presence/components/OnlineDot";
 import { TypingIndicator } from "@/features/presence/components/TypingIndicator";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";

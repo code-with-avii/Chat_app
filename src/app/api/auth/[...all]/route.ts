@@ -6,6 +6,10 @@ import {
   getClientIp,
   rateLimitExceededResponse,
 } from "@/lib/http-rate-limit";
+import { assertRedisConfiguredInProduction } from "@/lib/redis";
+
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const authHandler = toNextJsHandler(auth);
 
@@ -27,9 +31,13 @@ function isOtpSendPath(pathname: string): boolean {
   );
 }
 
-export const GET = authHandler.GET;
+export async function GET(request: NextRequest) {
+  assertRedisConfiguredInProduction("Better Auth");
+  return authHandler.GET(request);
+}
 
 export async function POST(request: NextRequest) {
+  assertRedisConfiguredInProduction("Better Auth");
   if (isOtpSendPath(request.nextUrl.pathname)) {
     const ip = getClientIp(request);
     const ipResult = await otpIpRateLimiter.check(ip);

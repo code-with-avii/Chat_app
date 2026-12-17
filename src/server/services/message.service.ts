@@ -1,3 +1,4 @@
+import "server-only";
 import mongoose from "mongoose";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/db";
@@ -487,20 +488,23 @@ export async function markDeliveredForUser(userId: string): Promise<
     .lean()
     .exec();
 
-  const results: Array<{ conversationId: string; deliveredMessageIds: string[] }> = [];
+  const results = await Promise.all(
+    conversations.map(async (conv) => {
+      const convId = conv._id.toString();
+      const res = await markDelivered({ conversationId: convId, userId });
+      return res.deliveredMessageIds.length > 0
+        ? {
+            conversationId: convId,
+            deliveredMessageIds: res.deliveredMessageIds,
+          }
+        : null;
+    })
+  );
 
-  for (const conv of conversations) {
-    const convId = conv._id.toString();
-    const res = await markDelivered({ conversationId: convId, userId });
-    if (res.deliveredMessageIds.length > 0) {
-      results.push({
-        conversationId: convId,
-        deliveredMessageIds: res.deliveredMessageIds,
-      });
-    }
-  }
-
-  return results;
+  return results.filter(
+    (r): r is { conversationId: string; deliveredMessageIds: string[] } =>
+      r !== null
+  );
 }
 
 export interface MarkReadResult {
@@ -654,53 +658,64 @@ export async function resyncMessages(
     resyncMessagesSchema.parse(input);
   await connectToDatabase();
 
-  // Deduplicate conversation requests by conversationId
+  // Deduplicate valid conversation IDs and verify membership in ONE query (eliminates N+1)
   const uniqueEntries = new Map<string, string | undefined>();
   for (const entry of conversations) {
-    if (!uniqueEntries.has(entry.conversationId)) {
+    if (
+      mongoose.Types.ObjectId.isValid(entry.conversationId) &&
+      !uniqueEntries.has(entry.conversationId)
+    ) {
       uniqueEntries.set(entry.conversationId, entry.lastMessageId);
     }
   }
 
-  const results: ResyncConversationResult[] = [];
+  if (uniqueEntries.size === 0) {
+    return [];
+  }
 
-  for (const [conversationId, lastMessageId] of uniqueEntries.entries()) {
-    if (!mongoose.Types.ObjectId.isValid(conversationId)) {
-      continue;
-    }
+  const candidateObjectIds = Array.from(uniqueEntries.keys()).map(
+    (id) => new mongoose.Types.ObjectId(id)
+  );
+  const authorizedConvs = await Conversation.find({
+    _id: { $in: candidateObjectIds },
+    members: userId,
+  })
+    .select("_id")
+    .lean()
+    .exec();
 
-    const member = await isMember({ convId: conversationId, userId });
-    if (!member) {
-      continue;
-    }
+  const authorizedIds = authorizedConvs.map((c) => c._id.toString());
 
-    const convObjectId = new mongoose.Types.ObjectId(conversationId);
-    const hasValidLastId =
-      !!lastMessageId && mongoose.Types.ObjectId.isValid(lastMessageId);
+  const results = await Promise.all(
+    authorizedIds.map(async (conversationId): Promise<ResyncConversationResult> => {
+      const lastMessageId = uniqueEntries.get(conversationId);
+      const convObjectId = new mongoose.Types.ObjectId(conversationId);
+      const hasValidLastId =
+        !!lastMessageId && mongoose.Types.ObjectId.isValid(lastMessageId);
 
-    if (hasValidLastId) {
-      const missed = await Message.find({
-        conversationId: convObjectId,
-        deletedFor: { $ne: userId },
-        _id: { $gt: new mongoose.Types.ObjectId(lastMessageId) },
-      })
-        .sort({ _id: 1 })
-        .limit(limitPerConversation + 1)
-        .lean<IMessage[]>()
-        .exec();
+      if (hasValidLastId) {
+        const missed = await Message.find({
+          conversationId: convObjectId,
+          deletedFor: { $ne: userId },
+          _id: { $gt: new mongoose.Types.ObjectId(lastMessageId) },
+        })
+          .sort({ _id: 1 })
+          .limit(limitPerConversation + 1)
+          .lean<IMessage[]>()
+          .exec();
 
-      const hasMore = missed.length > limitPerConversation;
-      if (hasMore) {
-        missed.pop();
+        const hasMore = missed.length > limitPerConversation;
+        if (hasMore) {
+          missed.pop();
+        }
+
+        return {
+          conversationId,
+          messages: missed,
+          hasMore,
+        };
       }
 
-      results.push({
-        conversationId,
-        messages: missed,
-        hasMore,
-      });
-    } else {
-      // No valid lastMessageId known on client: return the latest window chronologically
       const latest = await Message.find({
         conversationId: convObjectId,
         deletedFor: { $ne: userId },
@@ -716,13 +731,13 @@ export async function resyncMessages(
       }
       latest.reverse();
 
-      results.push({
+      return {
         conversationId,
         messages: latest,
         hasMore,
-      });
-    }
-  }
+      };
+    })
+  );
 
   return results;
 }

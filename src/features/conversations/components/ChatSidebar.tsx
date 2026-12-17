@@ -3,12 +3,17 @@
 
 import * as React from "react";
 import Link from "next/link";
+import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import { MessageSquare, Users } from "lucide-react";
 import { SidebarRail } from "./SidebarRail";
 import { ConversationList } from "./ConversationList";
-import { NewChatDialog } from "./NewChatDialog";
 import { UserMenu } from "./UserMenu";
+
+const NewChatDialog = dynamic(
+  () => import("./NewChatDialog").then((mod) => mod.NewChatDialog),
+  { ssr: false }
+);
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { cn } from "@/lib/utils";
 

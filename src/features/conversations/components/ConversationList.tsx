@@ -2,6 +2,7 @@
 "use client";
 
 import * as React from "react";
+import dynamic from "next/dynamic";
 import { useParams, useRouter } from "next/navigation";
 import { MessageSquare, Search, SquarePen, X } from "lucide-react";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
@@ -13,8 +14,12 @@ import {
 } from "@/features/conversations/conversationsSlice";
 import { selectOnlineUserIds } from "@/features/presence/presenceSlice";
 import { ConversationItem } from "./ConversationItem";
-import { NewChatDialog } from "./NewChatDialog";
 import { OnlineDot } from "@/features/presence/components/OnlineDot";
+
+const NewChatDialog = dynamic(
+  () => import("./NewChatDialog").then((mod) => mod.NewChatDialog),
+  { ssr: false }
+);
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";

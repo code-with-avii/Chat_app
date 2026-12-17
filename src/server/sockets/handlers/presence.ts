@@ -1,6 +1,9 @@
 import type { Server, Socket } from "socket.io";
 import { connectToDatabase } from "@/lib/db";
-import { getRedisClient } from "@/lib/redis";
+import {
+  assertRedisConfiguredInProduction,
+  getRedisClient,
+} from "@/lib/redis";
 import { Conversation } from "@/server/models/Conversation";
 import { logger } from "@/lib/logger";
 import type {
@@ -196,6 +199,7 @@ let cachedRedisPresenceStore: RedisPresenceStore | null = null;
  * Returns a RedisPresenceStore when REDIS_URL is configured, or falls back to MemoryPresenceStore.
  */
 export function createPresenceStore(): PresenceStore {
+  assertRedisConfiguredInProduction("presence tracking");
   const redis = getRedisClient();
   if (!redis) {
     return memoryPresenceStore;

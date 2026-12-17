@@ -1,19 +1,16 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { randomBytes } from "node:crypto";
-import { z } from "zod";
+import type { CountryCode } from "libphonenumber-js";
 import { getSession } from "@/lib/session";
-import { connectToDatabase } from "@/lib/db";
 import {
   createHttpRateLimiter,
   rateLimitExceededResponse,
 } from "@/lib/http-rate-limit";
-import { Invite } from "@/server/models/Invite";
-import { sendInviteEmail } from "@/lib/email";
+import { logger } from "@/lib/logger";
+import { createInviteBodySchema } from "@/server/schemas/invite.schemas";
+import { createInvite, InviteError } from "@/server/services/invite.service";
 
-const inviteSchema = z.object({
-  channel: z.enum(["email", "phone"]),
-  value: z.string().trim().min(1, "Value is required"),
-});
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 // Rate limit: 5 invites/min and 20 invites/day per user (Redis-backed when REDIS_URL is set)
 const inviteRateLimiter = createHttpRateLimiter("relay:http:invites", [
@@ -28,18 +25,18 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const body = await request.json();
-    const parsed = inviteSchema.safeParse(body);
+    const body = await request.json().catch(() => null);
+    const parsed = createInviteBodySchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
-        { error: "Invalid request payload", details: parsed.error.format() },
+        {
+          error: parsed.error.issues[0]?.message || "Invalid request payload",
+        },
         { status: 400 }
       );
     }
 
-    const { channel, value } = parsed.data;
     const inviterId = session.user.id;
-
     const rateResult = await inviteRateLimiter.check(inviterId);
     if (!rateResult.allowed) {
       return rateLimitExceededResponse(
@@ -48,53 +45,50 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    await connectToDatabase();
-
-    const token = randomBytes(24).toString("hex");
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-
-    const invite = await Invite.create({
-      inviterId,
-      channel,
-      value: channel === "email" ? value.toLowerCase() : value,
-      token,
-      expiresAt,
-      status: "pending",
-    });
-
     const origin =
       process.env.NEXT_PUBLIC_APP_URL ||
       request.nextUrl.origin ||
       "http://localhost:3000";
 
-    const inviteLink = `${origin}/login?ref=${token}&invite=${encodeURIComponent(value)}`;
-
-    if (channel === "email") {
-      try {
-        await sendInviteEmail(
-          value.toLowerCase(),
-          session.user.name || "A friend",
-          inviteLink
-        );
-      } catch (emailErr) {
-        console.warn("Failed to dispatch invite email:", emailErr);
-      }
-    }
+    const result = await createInvite({
+      inviterId,
+      inviterEmail: session.user.email,
+      inviterName: session.user.name,
+      channel: parsed.data.channel,
+      value: parsed.data.value,
+      defaultCountry: parsed.data.defaultCountry as CountryCode | undefined,
+      origin,
+    });
 
     return NextResponse.json(
       {
         success: true,
-        inviteId: invite._id.toString(),
-        channel,
-        value,
-        inviteLink,
+        ...result,
       },
-      { status: 201 }
+      {
+        status: 201,
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
+      }
     );
   } catch (err: unknown) {
-    const error = err as { message?: string };
+    if (err instanceof InviteError) {
+      const headers: Record<string, string> = {};
+      if (err.extra?.retryAfterSeconds) {
+        headers["Retry-After"] = String(err.extra.retryAfterSeconds);
+      }
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: err.code,
+          ...(err.extra?.alreadyRegistered ? { alreadyRegistered: true } : {}),
+        },
+        { status: err.status, headers }
+      );
+    }
+
+    logger.error({ error: (err as Error).message }, "Unexpected error creating invite");
     return NextResponse.json(
-      { error: error.message || "Failed to create invite" },
+      { error: "Failed to create invite" },
       { status: 500 }
     );
   }

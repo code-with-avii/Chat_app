@@ -1,6 +1,9 @@
 import type { Server as SocketIOServer } from "socket.io";
 import { createAdapter } from "@socket.io/redis-adapter";
-import { createRedisPubSubClients } from "@/lib/redis";
+import {
+  assertRedisConfiguredInProduction,
+  createRedisPubSubClients,
+} from "@/lib/redis";
 import { authSocketMiddleware } from "./middleware/auth";
 import { registerPresenceHandlers } from "./handlers/presence";
 import { registerMessageHandlers } from "./handlers/message";
@@ -28,6 +31,7 @@ export async function attachRedisAdapter(
   >,
   getPubSubClients: typeof createRedisPubSubClients = createRedisPubSubClients
 ): Promise<boolean> {
+  assertRedisConfiguredInProduction("Socket.IO Redis adapter");
   try {
     const clients = await getPubSubClients();
     if (!clients) {
@@ -38,6 +42,9 @@ export async function attachRedisAdapter(
     logger.info("Socket.IO Redis adapter attached");
     return true;
   } catch (err) {
+    if (process.env.NODE_ENV === "production") {
+      throw err;
+    }
     logger.warn(
       { error: (err as Error).message },
       "Failed to attach Socket.IO Redis adapter; falling back to in-memory adapter"

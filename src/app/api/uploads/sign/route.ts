@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import { getSession } from "@/lib/session";
 import { cloudinary } from "@/lib/cloudinary";
 
+export const runtime = "nodejs";
+export const maxDuration = 10;
+
 export async function POST() {
   try {
     const session = await getSession();
@@ -47,7 +50,7 @@ export async function POST() {
         allowedFormats: ["jpg", "jpeg", "png", "webp", "gif"],
       },
       {
-        headers: { "Cache-Control": "no-store, max-age=0" },
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
       }
     );
   } catch (error: unknown) {

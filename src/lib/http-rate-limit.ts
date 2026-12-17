@@ -1,5 +1,9 @@
+import "server-only";
 import { NextResponse, type NextRequest } from "next/server";
-import { getRedisClient } from "@/lib/redis";
+import {
+  assertRedisConfiguredInProduction,
+  getRedisClient,
+} from "@/lib/redis";
 import { logger } from "@/lib/logger";
 
 export interface HttpRateLimitRule {
@@ -222,6 +226,7 @@ export function createHttpRateLimiter(
 
   return {
     async check(key: string): Promise<HttpRateLimitResult> {
+      assertRedisConfiguredInProduction(`HTTP rate limiter (${keyPrefix})`);
       const redis = getRedisClient();
       if (!redis) {
         return memoryFallback.check(key);

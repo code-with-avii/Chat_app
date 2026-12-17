@@ -34,7 +34,23 @@ export interface LookupFoundUser {
 
 export type LookupResult =
   | { found: true; user: LookupFoundUser }
-  | { found: false; inviteable: boolean; channel?: "email" | "phone" };
+  | {
+      found: false;
+      inviteable: boolean;
+      channel?: "email" | "phone";
+      isSelf?: boolean;
+    };
+
+export interface CreateInviteResponse {
+  success: boolean;
+  inviteId: string;
+  inviteLink: string;
+  whatsappUrl?: string;
+  shareText?: string;
+  channel: "email" | "phone";
+  value: string;
+  expiresAt: string;
+}
 
 export async function lookupUserApi(
   q: string,
@@ -60,7 +76,7 @@ export async function lookupUserApi(
 export async function createInviteApi(
   channel: "email" | "phone",
   value: string
-): Promise<{ success: boolean; inviteLink: string; channel: string; value: string }> {
+): Promise<CreateInviteResponse> {
   const res = await fetch("/api/invites", {
     method: "POST",
     headers: {
@@ -71,7 +87,13 @@ export async function createInviteApi(
 
   if (!res.ok) {
     const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.error || "Failed to create invite");
+    const err = new Error(errorData.error || "Failed to create invite") as Error & {
+      alreadyRegistered?: boolean;
+      code?: string;
+    };
+    err.alreadyRegistered = Boolean(errorData.alreadyRegistered);
+    err.code = errorData.code;
+    throw err;
   }
 
   return res.json();

@@ -197,6 +197,23 @@ describe("HTTP Rate Limiter & Endpoint Enforcement", () => {
         create: vi.fn(async () => ({ _id: { toString: () => "inv-1" } })),
       },
     }));
+    vi.doMock("@/server/services/invite.service", () => ({
+      InviteError: class InviteError extends Error {
+        status = 400;
+        code = "INVALID_INPUT";
+      },
+      createInvite: vi.fn(async ({ value }: { value: string }) => ({
+        inviteId: "inv-1",
+        channel: "email",
+        value,
+        inviteLink: "http://localhost:3000/login?ref=mock",
+        expiresAt: new Date().toISOString(),
+      })),
+      acceptPendingInvitesForUser: vi.fn(async () => ({
+        acceptedCount: 0,
+        conversationIds: [],
+      })),
+    }));
     vi.doMock("@/server/services/conversation.service", () => ({
       listConversations: vi.fn(async () => []),
       searchUsers: vi.fn(async () => []),
@@ -264,6 +281,7 @@ describe("HTTP Rate Limiter & Endpoint Enforcement", () => {
     vi.doUnmock("@/lib/db");
     vi.doUnmock("@/lib/email");
     vi.doUnmock("@/server/models/Invite");
+    vi.doUnmock("@/server/services/invite.service");
     vi.doUnmock("@/server/services/conversation.service");
   });
 

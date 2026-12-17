@@ -3,6 +3,7 @@
 
 import * as React from "react";
 import Image from "next/image";
+import dynamic from "next/dynamic";
 import {
   AlertCircle,
   Check,
@@ -28,8 +29,12 @@ import {
   getBlurPlaceholderUrl,
 } from "@/lib/cloudinary-url";
 import { formatTime } from "@/lib/format-time";
-import { ImageLightbox } from "./ImageLightbox";
 import { cn } from "@/lib/utils";
+
+const ImageLightbox = dynamic(
+  () => import("./ImageLightbox").then((mod) => mod.ImageLightbox),
+  { ssr: false, loading: () => null }
+);
 
 const QUICK_REACTIONS = ["👍", "❤️", "😂", "😮", "😢", "🔥"];
 
@@ -220,7 +225,7 @@ export const MessageBubble = React.memo(function MessageBubble({
                       </button>
 
                       {/* Lightbox Dialog */}
-                      {message.imageUrl && (
+                      {message.imageUrl && lightboxOpen && (
                         <ImageLightbox
                           src={message.imageUrl}
                           open={lightboxOpen}

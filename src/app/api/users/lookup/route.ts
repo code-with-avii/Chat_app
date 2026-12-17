@@ -1,43 +1,31 @@
 import { NextResponse, type NextRequest } from "next/server";
+import mongoose from "mongoose";
+import type { CountryCode } from "libphonenumber-js";
 import { getSession } from "@/lib/session";
 import { connectToDatabase } from "@/lib/db";
+import {
+  createHttpRateLimiter,
+  rateLimitExceededResponse,
+} from "@/lib/http-rate-limit";
+import { logger } from "@/lib/logger";
 import { User } from "@/server/models/User";
 import { classifyQuery } from "@/lib/classifyQuery";
+import { countryCodeSchema } from "@/server/schemas/invite.schemas";
 
-interface RateLimitRecord {
-  minuteTimestamps: number[];
-  dayTimestamps: number[];
-}
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
-const lookupRateLimits = new Map<string, RateLimitRecord>();
+// Sliding window rate limiter: 20 per minute, 200 per day per user
+const lookupRateLimiter = createHttpRateLimiter("relay:http:lookup", [
+  { limit: 20, windowMs: 60_000 },
+  { limit: 200, windowMs: 86_400_000 },
+]);
 
-/**
- * In-memory sliding window rate limiter: 20 per minute, 200 per day per user.
- */
-function checkRateLimit(userId: string): { allowed: boolean; retryAfter?: number } {
-  const now = Date.now();
-  let record = lookupRateLimits.get(userId);
-  if (!record) {
-    record = { minuteTimestamps: [], dayTimestamps: [] };
-    lookupRateLimits.set(userId, record);
+function buildNotSelfFilter(userId: string): Record<string, unknown> {
+  if (mongoose.Types.ObjectId.isValid(userId)) {
+    return { _id: { $ne: new mongoose.Types.ObjectId(userId) } };
   }
-
-  record.minuteTimestamps = record.minuteTimestamps.filter((t) => now - t < 60_000);
-  record.dayTimestamps = record.dayTimestamps.filter((t) => now - t < 86_400_000);
-
-  if (record.minuteTimestamps.length >= 20) {
-    const oldest = record.minuteTimestamps[0];
-    return { allowed: false, retryAfter: Math.ceil((60_000 - (now - oldest)) / 1000) };
-  }
-
-  if (record.dayTimestamps.length >= 200) {
-    const oldest = record.dayTimestamps[0];
-    return { allowed: false, retryAfter: Math.ceil((86_400_000 - (now - oldest)) / 1000) };
-  }
-
-  record.minuteTimestamps.push(now);
-  record.dayTimestamps.push(now);
-  return { allowed: true };
+  return { id: { $ne: userId } };
 }
 
 export async function GET(request: NextRequest) {
@@ -58,25 +46,26 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    const countryParam = searchParams.get("country") || undefined;
+    const parsedCountry = countryCodeSchema.safeParse(countryParam);
+    const defaultCountry: CountryCode = parsedCountry.success && parsedCountry.data
+      ? (parsedCountry.data as CountryCode)
+      : "US";
+
     // Rate limiting check
-    const rateLimit = checkRateLimit(session.user.id);
-    if (!rateLimit.allowed) {
-      return NextResponse.json(
-        { error: "Rate limit exceeded. Please try again later." },
-        {
-          status: 429,
-          headers: {
-            "Retry-After": String(rateLimit.retryAfter || 60),
-          },
-        }
+    const rateResult = await lookupRateLimiter.check(session.user.id);
+    if (!rateResult.allowed) {
+      return rateLimitExceededResponse(
+        rateResult,
+        "Rate limit exceeded. Please try again later."
       );
     }
 
     await connectToDatabase();
 
-    const classification = classifyQuery(trimmed);
+    const classification = classifyQuery(trimmed, defaultCountry);
+    const notSelf = buildNotSelfFilter(session.user.id);
 
-    // Exact match query based on classified input type
     let userDoc: {
       _id: { toString(): string };
       name: string;
@@ -86,7 +75,7 @@ export async function GET(request: NextRequest) {
 
     if (classification.type === "email") {
       userDoc = await User.findOne({
-        _id: { $ne: session.user.id },
+        ...notSelf,
         email: classification.value,
         discoverableByEmail: { $ne: false },
       })
@@ -95,7 +84,7 @@ export async function GET(request: NextRequest) {
         .exec();
     } else if (classification.type === "phone") {
       userDoc = await User.findOne({
-        _id: { $ne: session.user.id },
+        ...notSelf,
         phone: classification.value,
         phoneVerified: true,
         discoverableByPhone: { $ne: false },
@@ -118,13 +107,43 @@ export async function GET(request: NextRequest) {
           },
         },
         {
-          headers: { "Cache-Control": "no-store, max-age=0" },
+          headers: { "Cache-Control": "private, no-store, max-age=0" },
         }
       );
     }
 
-    // Not found
     if (classification.type === "email" || classification.type === "phone") {
+      // Check if user searched their own email/phone or non-discoverable existing user
+      const isSelfEmail =
+        classification.type === "email" &&
+        session.user.email?.toLowerCase() === classification.value;
+
+      const selfPhoneDoc =
+        classification.type === "phone"
+          ? await User.findOne({
+              _id: mongoose.Types.ObjectId.isValid(session.user.id)
+                ? new mongoose.Types.ObjectId(session.user.id)
+                : session.user.id,
+              phone: classification.value,
+            })
+              .select("_id")
+              .lean()
+              .exec()
+          : null;
+
+      if (isSelfEmail || selfPhoneDoc) {
+        return NextResponse.json(
+          {
+            found: false,
+            inviteable: false,
+            isSelf: true,
+          },
+          {
+            headers: { "Cache-Control": "private, no-store, max-age=0" },
+          }
+        );
+      }
+
       return NextResponse.json(
         {
           found: false,
@@ -132,7 +151,7 @@ export async function GET(request: NextRequest) {
           channel: classification.type,
         },
         {
-          headers: { "Cache-Control": "no-store, max-age=0" },
+          headers: { "Cache-Control": "private, no-store, max-age=0" },
         }
       );
     }
@@ -143,13 +162,16 @@ export async function GET(request: NextRequest) {
         inviteable: false,
       },
       {
-        headers: { "Cache-Control": "no-store, max-age=0" },
+        headers: { "Cache-Control": "private, no-store, max-age=0" },
       }
     );
   } catch (error: unknown) {
-    const err = error as { message?: string };
+    logger.error(
+      { error: (error as Error).message },
+      "Failed to process user lookup"
+    );
     return NextResponse.json(
-      { error: err.message || "Internal server error" },
+      { error: "Failed to look up user" },
       { status: 500 }
     );
   }

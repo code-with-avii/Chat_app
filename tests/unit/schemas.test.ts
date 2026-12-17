@@ -15,6 +15,13 @@ import {
   reactMessagePayloadSchema,
   resyncMessagesPayloadSchema,
 } from "@/server/schemas/message.schemas";
+import {
+  acceptInviteBodySchema,
+  createInviteBodySchema,
+  normalizePhoneToE164,
+  phoneVerificationRequestSchema,
+  phoneVerificationVerifySchema,
+} from "@/server/schemas/invite.schemas";
 
 describe("Socket & API Zod Schemas Validation", () => {
   describe("sendMessagePayloadSchema", () => {
@@ -328,6 +335,62 @@ describe("Socket & API Zod Schemas Validation", () => {
           conversationId: "conv-1",
           messageId: "msg-1",
           emoji: "bad emoji",
+        }).success
+      ).toBe(false);
+    });
+
+    it("validates invite and phone verification schemas", () => {
+      expect(
+        createInviteBodySchema.safeParse({
+          channel: "email",
+          value: "friend@example.com",
+        }).success
+      ).toBe(true);
+
+      expect(
+        createInviteBodySchema.safeParse({
+          channel: "email",
+          value: "bad-email",
+        }).success
+      ).toBe(false);
+
+      expect(
+        createInviteBodySchema.safeParse({
+          channel: "phone",
+          value: "(415) 555-2671",
+          defaultCountry: "US",
+        }).success
+      ).toBe(true);
+
+      expect(
+        createInviteBodySchema.safeParse({
+          channel: "phone",
+          value: "123",
+        }).success
+      ).toBe(false);
+
+      expect(normalizePhoneToE164("(415) 555-2671", "US")).toBe("+14155552671");
+
+      expect(
+        acceptInviteBodySchema.safeParse({ token: "a".repeat(64) }).success
+      ).toBe(true);
+      expect(
+        acceptInviteBodySchema.safeParse({ token: "short" }).success
+      ).toBe(false);
+
+      expect(
+        phoneVerificationRequestSchema.safeParse({ phone: "+14155552671" }).success
+      ).toBe(true);
+      expect(
+        phoneVerificationVerifySchema.safeParse({
+          phone: "+14155552671",
+          code: "123456",
+        }).success
+      ).toBe(true);
+      expect(
+        phoneVerificationVerifySchema.safeParse({
+          phone: "+14155552671",
+          code: "12ab56",
         }).success
       ).toBe(false);
     });

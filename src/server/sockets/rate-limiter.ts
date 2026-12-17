@@ -1,4 +1,7 @@
-import { getRedisClient } from "@/lib/redis";
+import {
+  assertRedisConfiguredInProduction,
+  getRedisClient,
+} from "@/lib/redis";
 import { logger } from "@/lib/logger";
 
 export interface RateLimiter {
@@ -161,6 +164,7 @@ export function createRateLimiter(options?: RateLimiterOptions): RateLimiter {
 
   return {
     async tryConsume(key: string): Promise<boolean> {
+      assertRedisConfiguredInProduction("socket event rate limiter");
       const redis = getRedisClient();
       if (!redis) {
         return memoryFallback.tryConsume(key);

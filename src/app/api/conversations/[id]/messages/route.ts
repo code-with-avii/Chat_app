@@ -8,6 +8,10 @@ import {
   markRead,
 } from "@/server/services/message.service";
 import { clientMessageIdSchema } from "@/server/schemas/message.schemas";
+import { publishToConversation } from "@/server/realtime/publisher";
+
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
 const postMessageBodySchema = z
   .object({
@@ -40,8 +44,11 @@ export async function GET(
 
     const { searchParams } = request.nextUrl;
     const cursor = searchParams.get("cursor") || undefined;
-    const limit = searchParams.has("limit")
+    const rawLimit = searchParams.has("limit")
       ? parseInt(searchParams.get("limit")!, 10)
+      : 30;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(100, Math.max(1, rawLimit))
       : 30;
 
     const result = await getMessages({
@@ -55,7 +62,7 @@ export async function GET(
     await markRead({ conversationId: id, userId: session.user.id });
 
     return NextResponse.json(result, {
-      headers: { "Cache-Control": "no-store, max-age=0" },
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
     });
   } catch (error: unknown) {
     const err = error as { message?: string };
@@ -113,8 +120,8 @@ export async function POST(
       replyToMessageId: parseResult.data.replyToMessageId,
     });
 
-    // Real-time broadcast if Socket.IO server is attached to globalThis and message was newly created
-    if (globalThis.io && !message.isDuplicate) {
+    // Real-time broadcast via event publisher when message was newly created
+    if (!message.isDuplicate) {
       const messagePayload = {
         _id: message._id.toString(),
         conversationId: message.conversationId.toString(),
@@ -133,8 +140,8 @@ export async function POST(
         updatedAt: message.updatedAt.toISOString(),
       };
 
-      globalThis.io.to(`conv:${id}`).emit("message:new", messagePayload);
-      globalThis.io.to(`conv:${id}`).emit("conversation:updated", {
+      await publishToConversation(id, "message:new", messagePayload);
+      await publishToConversation(id, "conversation:updated", {
         conversationId: id,
         lastMessage: {
           text: messagePayload.text,
@@ -147,7 +154,7 @@ export async function POST(
 
     return NextResponse.json(message, {
       status: message.isDuplicate ? 200 : 201,
-      headers: { "Cache-Control": "no-store" },
+      headers: { "Cache-Control": "private, no-store, max-age=0" },
     });
   } catch (error: unknown) {
     const err = error as { message?: string };

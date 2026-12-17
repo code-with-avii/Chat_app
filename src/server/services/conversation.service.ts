@@ -1,13 +1,20 @@
+import "server-only";
 import mongoose from "mongoose";
+import type { Filter } from "mongodb";
 import { z } from "zod";
 import { connectToDatabase } from "@/lib/db";
-import { Conversation, type ILastMessageSnapshot } from "../models/Conversation";
+import {
+  Conversation,
+  type IConversation,
+  type ILastMessageSnapshot,
+} from "../models/Conversation";
 
 // -------------------------------------------------------------
 // Input Validation Schemas
 // -------------------------------------------------------------
 export const listConversationsSchema = z.object({
   userId: z.string().min(1, "User ID is required"),
+  limit: z.number().int().min(1).max(100).default(50),
 });
 
 export const getOrCreateDirectSchema = z
@@ -61,21 +68,91 @@ export interface ConversationWithMembers {
   updatedAt: Date;
 }
 
-/**
- * Creates deterministic direct conversation key
- */
+interface RawUserDoc {
+  _id: mongoose.Types.ObjectId | string;
+  id?: string;
+  name: string;
+  email: string;
+  image?: string | null;
+  username?: string | null;
+  blockedUsers?: string[];
+}
+
 function makeDirectKey(u1: string, u2: string): string {
   return [u1, u2].sort().join(":");
 }
 
+function buildUserIdFilter(userIds: string[]): Filter<RawUserDoc> {
+  const objectIds = userIds
+    .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  return {
+    $or: [
+      ...(objectIds.length > 0 ? [{ _id: { $in: objectIds } }] : []),
+      { _id: { $in: userIds } },
+      { id: { $in: userIds } },
+    ],
+  };
+}
+
+function normalizeUnreadCounts(
+  raw: Record<string, number> | Map<string, number> | undefined
+): Record<string, number> {
+  if (!raw) return {};
+  if (raw instanceof Map) {
+    return Object.fromEntries(raw);
+  }
+  return { ...raw };
+}
+
+function normalizeLastReadIds(
+  raw: Record<string, string> | Map<string, string> | undefined
+): Record<string, string> | undefined {
+  if (!raw) return undefined;
+  if (raw instanceof Map) {
+    return Object.fromEntries(raw);
+  }
+  return { ...raw };
+}
+
+async function fetchMemberSummaries(
+  db: mongoose.mongo.Db,
+  memberIds: string[]
+): Promise<UserSummary[]> {
+  if (memberIds.length === 0) return [];
+
+  const users = await db
+    .collection<RawUserDoc>("user")
+    .find(buildUserIdFilter(memberIds), {
+      projection: {
+        _id: 1,
+        id: 1,
+        name: 1,
+        email: 1,
+        image: 1,
+        username: 1,
+      },
+    })
+    .toArray();
+
+  return users.map((u) => ({
+    id: u.id || u._id.toString(),
+    name: u.name,
+    email: u.email,
+    image: u.image || null,
+    username: u.username || null,
+  }));
+}
+
 /**
- * Lists all conversations for a user joined with Better Auth user details in ONE aggregation query.
- * No N+1 queries.
+ * Lists conversations for a user joined with Better Auth user details in ONE capped aggregation query.
+ * Uses compound index { members: 1, updatedAt: -1 } with no N+1 queries.
  */
 export async function listConversations(
-  input: z.infer<typeof listConversationsSchema>
+  input: z.input<typeof listConversationsSchema>
 ): Promise<ConversationWithMembers[]> {
-  const { userId } = listConversationsSchema.parse(input);
+  const { userId, limit } = listConversationsSchema.parse(input);
   await connectToDatabase();
 
   const results = await Conversation.aggregate([
@@ -88,6 +165,9 @@ export async function listConversations(
       $sort: {
         updatedAt: -1,
       },
+    },
+    {
+      $limit: limit,
     },
     {
       $lookup: {
@@ -152,6 +232,13 @@ export async function listConversations(
 
 export type DirectConversationResult = ConversationWithMembers & { isNew: boolean };
 
+interface FindOneAndUpdateMetadataResult {
+  lastErrorObject?: {
+    updatedExisting?: boolean;
+  };
+  value?: IConversation | null;
+}
+
 /**
  * Finds or creates a 1-on-1 direct conversation with a unique sparse index guard.
  */
@@ -170,25 +257,11 @@ export async function getOrCreateDirect(
   const db = mongoose.connection.db;
   if (!db) throw new Error("Database not connected");
 
-  // Validate that the recipient exists, is not the sender, and has not blocked the sender
-  interface RawUserDoc {
-    _id: mongoose.Types.ObjectId | string;
-    name: string;
-    email: string;
-    image?: string | null;
-    username?: string | null;
-    blockedUsers?: string[];
-  }
-
-  const recipient = await db.collection<RawUserDoc>("user").findOne({
-    $or: [
-      ...(mongoose.Types.ObjectId.isValid(otherId)
-        ? [{ _id: new mongoose.Types.ObjectId(otherId) }]
-        : []),
-      { _id: otherId as any },
-      { id: otherId },
-    ],
-  });
+  const recipient = await db
+    .collection<RawUserDoc>("user")
+    .findOne(buildUserIdFilter([otherId]), {
+      projection: { _id: 1, blockedUsers: 1 },
+    });
 
   if (!recipient) {
     throw new Error("Recipient does not exist");
@@ -203,13 +276,14 @@ export async function getOrCreateDirect(
 
   const directKey = makeDirectKey(userId, otherId);
 
-  // Check if conversation already existed
-  let conv = await Conversation.findOne({ directKey }).lean().exec();
+  let conv: IConversation | null = await Conversation.findOne({ directKey })
+    .lean<IConversation>()
+    .exec();
   let isNew = false;
 
   if (!conv) {
     try {
-      const result = await Conversation.findOneAndUpdate(
+      const result = (await Conversation.findOneAndUpdate(
         { directKey },
         {
           $setOnInsert: {
@@ -227,16 +301,23 @@ export async function getOrCreateDirect(
           new: true,
           includeResultMetadata: true,
         }
-      ).lean().exec();
+      )
+        .lean()
+        .exec()) as unknown as FindOneAndUpdateMetadataResult | IConversation | null;
 
-      const lastError = (result as any)?.lastErrorObject;
-      isNew = lastError ? !lastError.updatedExisting : true;
-      conv = (result as any)?.value || (result as any);
+      if (result && "lastErrorObject" in result) {
+        isNew = !result.lastErrorObject?.updatedExisting;
+        conv = result.value ?? null;
+      } else {
+        isNew = true;
+        conv = result as IConversation | null;
+      }
     } catch (err: unknown) {
-      // Handle MongoDB E11000 duplicate key error on simultaneous creates
       const mongoErr = err as { code?: number };
       if (mongoErr.code === 11000) {
-        conv = await Conversation.findOne({ directKey }).lean().exec();
+        conv = await Conversation.findOne({ directKey })
+          .lean<IConversation>()
+          .exec();
         isNew = false;
       } else {
         throw err;
@@ -250,64 +331,22 @@ export async function getOrCreateDirect(
     throw new Error("Failed to find or create conversation");
   }
 
-  // Fetch joined conversation representation
-  const allConversations = await listConversations({ userId });
-  const matched = allConversations.find(
-    (c) => c._id.toString() === conv!._id.toString()
-  );
-
-  if (!matched) {
-    const users = await db
-      .collection<RawUserDoc>("user")
-      .find({
-        $or: [
-          ...(mongoose.Types.ObjectId.isValid(userId)
-            ? [{ _id: new mongoose.Types.ObjectId(userId) }]
-            : []),
-          { _id: userId as any },
-          { id: userId },
-          ...(mongoose.Types.ObjectId.isValid(otherId)
-            ? [{ _id: new mongoose.Types.ObjectId(otherId) }]
-            : []),
-          { _id: otherId as any },
-          { id: otherId },
-        ],
-      })
-      .toArray();
-
-    const unreadObj: Record<string, number> = {};
-    if (conv.unreadCounts instanceof Map) {
-      conv.unreadCounts.forEach((val, key) => {
-        unreadObj[key] = val;
-      });
-    } else if (conv.unreadCounts && typeof conv.unreadCounts === "object") {
-      Object.assign(unreadObj, conv.unreadCounts);
-    }
-
-    return {
-      _id: conv._id as mongoose.Types.ObjectId,
-      members: conv.members,
-      isGroup: conv.isGroup,
-      name: conv.name,
-      directKey: conv.directKey,
-      lastMessage: conv.lastMessage || null,
-      unreadCounts: unreadObj,
-      memberUsers: users.map((u) => ({
-        id: u._id.toString(),
-        name: u.name,
-        email: u.email,
-        image: u.image || null,
-        username: u.username || null,
-      })),
-      unreadCount: 0,
-      createdAt: conv.createdAt,
-      updatedAt: conv.updatedAt,
-      isNew,
-    };
-  }
+  const memberUsers = await fetchMemberSummaries(db, conv.members);
+  const unreadObj = normalizeUnreadCounts(conv.unreadCounts);
 
   return {
-    ...matched,
+    _id: conv._id as mongoose.Types.ObjectId,
+    members: conv.members,
+    isGroup: conv.isGroup,
+    name: conv.name,
+    directKey: conv.directKey,
+    lastMessage: conv.lastMessage || null,
+    unreadCounts: unreadObj,
+    lastReadMessageIds: normalizeLastReadIds(conv.lastReadMessageIds),
+    memberUsers,
+    unreadCount: unreadObj[userId] || 0,
+    createdAt: conv.createdAt,
+    updatedAt: conv.updatedAt,
     isNew,
   };
 }
@@ -320,6 +359,9 @@ export async function createGroupConversation(
 ): Promise<ConversationWithMembers> {
   const { name, creatorId, memberIds } = createGroupSchema.parse(input);
   await connectToDatabase();
+
+  const db = mongoose.connection.db;
+  if (!db) throw new Error("Database not connected");
 
   const uniqueMembers = Array.from(new Set([creatorId, ...memberIds]));
   if (uniqueMembers.length < 2) {
@@ -338,32 +380,7 @@ export async function createGroupConversation(
     unreadCounts: unreadObj,
   });
 
-  const allConversations = await listConversations({ userId: creatorId });
-  const matched = allConversations.find(
-    (c) => c._id.toString() === conv._id.toString()
-  );
-
-  if (matched) return matched;
-
-  const db = mongoose.connection.db;
-  if (!db) throw new Error("Database not connected");
-
-  interface RawUserDoc {
-    _id: mongoose.Types.ObjectId | string;
-    name: string;
-    email: string;
-    image?: string | null;
-    username?: string | null;
-  }
-
-  const users = await db
-    .collection<RawUserDoc>("user")
-    .find({
-      $expr: {
-        $in: [{ $toString: "$_id" }, uniqueMembers],
-      },
-    })
-    .toArray();
+  const memberUsers = await fetchMemberSummaries(db, uniqueMembers);
 
   return {
     _id: conv._id as mongoose.Types.ObjectId,
@@ -373,13 +390,7 @@ export async function createGroupConversation(
     directKey: undefined,
     lastMessage: null,
     unreadCounts: unreadObj,
-    memberUsers: users.map((u) => ({
-      id: u._id.toString(),
-      name: u.name,
-      email: u.email,
-      image: u.image || null,
-      username: u.username || null,
-    })),
+    memberUsers,
     unreadCount: 0,
     createdAt: conv.createdAt,
     updatedAt: conv.updatedAt,
@@ -424,33 +435,37 @@ export async function searchUsers(
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const regex = new RegExp(escaped, "i");
 
-  interface RawUserDoc {
-    _id: mongoose.Types.ObjectId | string;
-    name: string;
-    email: string;
-    image?: string | null;
-    username?: string | null;
-  }
-
   const users = await db
     .collection<RawUserDoc>("user")
-    .find({
-      $and: [
-        {
-          $expr: {
-            $ne: [{ $toString: "$_id" }, excludeId],
+    .find(
+      {
+        $and: [
+          {
+            $expr: {
+              $ne: [{ $toString: "$_id" }, excludeId],
+            },
           },
+          {
+            $or: [{ name: regex }, { email: regex }, { username: regex }],
+          },
+        ],
+      },
+      {
+        projection: {
+          _id: 1,
+          id: 1,
+          name: 1,
+          email: 1,
+          image: 1,
+          username: 1,
         },
-        {
-          $or: [{ name: regex }, { email: regex }, { username: regex }],
-        },
-      ],
-    })
+      }
+    )
     .limit(20)
     .toArray();
 
   return users.map((u) => ({
-    id: u._id.toString(),
+    id: u.id || u._id.toString(),
     name: u.name,
     email: u.email,
     image: u.image || null,
