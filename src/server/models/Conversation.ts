@@ -14,6 +14,7 @@ export interface IConversation extends Document {
   directKey?: string; // Sorted "[userId1, userId2].sort().join(':')" for 1-on-1 uniqueness guard
   lastMessage?: ILastMessageSnapshot;
   unreadCounts: Map<string, number>; // Member ID -> unread count
+  lastReadMessageIds: Map<string, string>; // Member ID -> last read message ID
   createdAt: Date;
   updatedAt: Date;
 }
@@ -56,6 +57,11 @@ const ConversationSchema = new Schema<IConversation>(
     unreadCounts: {
       type: Map,
       of: Number,
+      default: {},
+    },
+    lastReadMessageIds: {
+      type: Map,
+      of: String,
       default: {},
     },
   },

@@ -1,10 +1,13 @@
 "use client";
 
 import * as React from "react";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ChevronDown, MessageSquare } from "lucide-react";
-import type { UIMessage } from "@/features/messages/messagesSlice";
+import {
+  DEFAULT_VIRTUOSO_START_INDEX,
+  type UIMessage,
+} from "@/features/messages/messagesSlice";
 import { useInfiniteMessages } from "../hooks/useInfiniteMessages";
-import { useAutoScroll } from "../hooks/useAutoScroll";
 import { useMarkRead } from "../hooks/useMarkRead";
 import { MessageBubble } from "./MessageBubble";
 import { Button } from "@/components/ui/button";
@@ -16,49 +19,92 @@ interface MessageListProps {
   messages: UIMessage[];
   isInitialLoading: boolean;
   memberUsersMap: Record<string, { name: string; image?: string | null }>;
+  isGroup?: boolean;
+  memberCount?: number;
   onRetryMessage?: (message: UIMessage) => void;
+  onReplyMessage?: (message: UIMessage) => void;
+  onEditMessage?: (message: UIMessage) => void;
+  onDeleteMessage?: (message: UIMessage, scope: "me" | "everyone") => void;
+  onReactMessage?: (message: UIMessage, emoji: string) => void;
 }
 
-/**
- * MessageList Architecture & Virtualization Justification:
- *
- * In cursor-paginated chat with 30-message chunking, reverse scroll preservation with
- * an IntersectionObserver at the top sentinel provides optimal performance for typical
- * chat depths (30-150 messages per session). Standard window virtualization (e.g. react-virtual)
- * introduces complex scroll jumps and layout shifts when dynamically loaded image heights resolve,
- * whereas native DOM rendering with top-sentinel scroll height offsetting guarantees 60fps
- * smoothness, perfect accessibility, and zero blank frame flashes.
- */
+export function formatMessageDateLabel(date: Date): string {
+  const now = new Date();
+  const yesterday = new Date();
+  yesterday.setDate(now.getDate() - 1);
+
+  if (date.toDateString() === now.toDateString()) {
+    return "Today";
+  }
+  if (date.toDateString() === yesterday.toDateString()) {
+    return "Yesterday";
+  }
+  return date.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
+  });
+}
+
 export function MessageList({
   conversationId,
   currentUserId,
   messages,
   isInitialLoading,
   memberUsersMap,
+  isGroup = false,
+  memberCount,
   onRetryMessage,
+  onReplyMessage,
+  onEditMessage,
+  onDeleteMessage,
+  onReactMessage,
 }: MessageListProps) {
-  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
-  const topSentinelRef = React.useRef<HTMLDivElement>(null);
+  const virtuosoRef = React.useRef<VirtuosoHandle>(null);
+  const [showScrollBottomButton, setShowScrollBottomButton] =
+    React.useState(false);
 
-  // Infinite scroll hook
-  const { isLoadingMore } = useInfiniteMessages({
-    conversationId,
-    topSentinelRef,
-    scrollContainerRef,
-  });
+  const { isLoadingMore, hasMore, prependedCount, loadMore } =
+    useInfiniteMessages({
+      conversationId,
+    });
 
-  // Auto scroll hook
-  const { showScrollBottomButton, scrollToBottom } = useAutoScroll({
-    scrollContainerRef,
-    messages,
-    currentUserId,
-  });
+  const latestServerMessageId = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (
+        m &&
+        m.deliveryStatus !== "sending" &&
+        m.deliveryStatus !== "failed" &&
+        !m._id.startsWith("temp_") &&
+        !m._id.startsWith("cli_") &&
+        !m._id.startsWith("mock_")
+      ) {
+        return m._id;
+      }
+    }
+    return undefined;
+  }, [messages]);
 
-  // Mark read hook
   useMarkRead({
     conversationId,
     hasUnread: true,
+    lastMessageId: latestServerMessageId,
   });
+
+  const firstItemIndex = Math.max(
+    0,
+    DEFAULT_VIRTUOSO_START_INDEX - prependedCount
+  );
+
+  const scrollToBottom = React.useCallback((smooth = true) => {
+    virtuosoRef.current?.scrollToIndex({
+      index: "LAST",
+      align: "end",
+      behavior: smooth ? "smooth" : "auto",
+    });
+    setShowScrollBottomButton(false);
+  }, []);
 
   if (isInitialLoading && messages.length === 0) {
     return (
@@ -98,87 +144,115 @@ export function MessageList({
 
   return (
     <div className="flex-1 relative min-h-0 overflow-hidden flex flex-col">
-      <div
-        ref={scrollContainerRef}
-        className="flex-1 overflow-y-auto px-4 py-4 space-y-1 overscroll-contain"
-        tabIndex={0}
-        aria-label="Message history"
-      >
-        {/* Top Sentinel for cursor pagination */}
-        <div ref={topSentinelRef} className="h-4 w-full flex items-center justify-center">
-          {isLoadingMore && (
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground py-2">
-              <span className="size-1.5 rounded-full bg-primary/70 animate-bounce" />
-              <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.15s]" />
-              <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.3s]" />
-            </div>
-          )}
-        </div>
-
-        {/* Messages with Date Separators */}
-        {messages.map((message, index) => {
+      <Virtuoso
+        ref={virtuosoRef}
+        className="flex-1 px-4 py-4 overscroll-contain select-text"
+        data={messages}
+        firstItemIndex={firstItemIndex}
+        initialTopMostItemIndex={Math.max(0, messages.length - 1)}
+        computeItemKey={(_index, message) => message.tempId || message._id}
+        startReached={() => {
+          if (hasMore && !isLoadingMore) {
+            void loadMore();
+          }
+        }}
+        atBottomStateChange={(atBottom) => setShowScrollBottomButton(!atBottom)}
+        atBottomThreshold={150}
+        followOutput={(isAtBottom) => {
+          const last = messages[messages.length - 1];
+          if (last?.sender === currentUserId) return "smooth";
+          return isAtBottom ? "smooth" : false;
+        }}
+        components={{
+          Header: () =>
+            isLoadingMore ? (
+              <div className="h-6 w-full flex items-center justify-center gap-1.5 text-xs text-muted-foreground py-2">
+                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce" />
+                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.15s]" />
+                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.3s]" />
+              </div>
+            ) : (
+              <div className="h-2" />
+            ),
+          Footer: () => <div className="h-2" />,
+        }}
+        itemContent={(index, message) => {
+          const localIndex = index - firstItemIndex;
           const isOwn = message.sender === currentUserId;
-          const prevMessage = messages[index - 1];
-          const nextMessage = messages[index + 1];
+          const prevMessage = messages[localIndex - 1];
+          const nextMessage = messages[localIndex + 1];
 
-          // Determine date separator
-          const currentDate = new Date(message.createdAt).toDateString();
-          const prevDate = prevMessage
-            ? new Date(prevMessage.createdAt).toDateString()
-            : null;
-          const showDateSeparator = currentDate !== prevDate;
-
+          const msgDate = new Date(message.createdAt);
+          const prevDate = prevMessage ? new Date(prevMessage.createdAt) : null;
+          const showDateSeparator =
+            !prevDate || msgDate.toDateString() !== prevDate.toDateString();
           const dateLabel = showDateSeparator
-            ? new Date(message.createdAt).toLocaleDateString([], {
-                month: "short",
-                day: "numeric",
-                year:
-                  new Date(message.createdAt).getFullYear() !==
-                  new Date().getFullYear()
-                    ? "numeric"
-                    : undefined,
-              })
+            ? formatMessageDateLabel(msgDate)
             : undefined;
 
-          // Determine whether avatar is shown (only on last message of consecutive group)
-          const isNextFromSameSender =
+          const isGrouped = Boolean(
+            prevMessage &&
+              prevMessage.sender === message.sender &&
+              !showDateSeparator &&
+              Math.abs(
+                msgDate.getTime() - new Date(prevMessage.createdAt).getTime()
+              ) <= 60_000
+          );
+
+          const isNextFromSameSender = Boolean(
             nextMessage &&
-            nextMessage.sender === message.sender &&
-            new Date(nextMessage.createdAt).toDateString() === currentDate;
+              nextMessage.sender === message.sender &&
+              new Date(nextMessage.createdAt).toDateString() ===
+                msgDate.toDateString() &&
+              Math.abs(
+                new Date(nextMessage.createdAt).getTime() - msgDate.getTime()
+              ) <= 60_000
+          );
 
           const showAvatar = !isOwn && !isNextFromSameSender;
-
           const senderInfo = memberUsersMap[message.sender];
+          const replySenderName = message.replyTo
+            ? message.replyTo.sender === currentUserId
+              ? "You"
+              : memberUsersMap[message.replyTo.sender]?.name || "Member"
+            : undefined;
 
           return (
             <MessageBubble
-              key={message.tempId || message._id}
               message={message}
               isOwn={isOwn}
               showAvatar={showAvatar}
+              isGrouped={isGrouped}
               showDateSeparator={showDateSeparator}
               dateLabel={dateLabel}
               senderName={senderInfo?.name}
               senderImage={senderInfo?.image}
+              isGroup={isGroup}
+              memberCount={memberCount}
+              memberUsersMap={memberUsersMap}
+              currentUserId={currentUserId}
+              replySenderName={replySenderName}
               onRetry={onRetryMessage}
+              onReply={onReplyMessage}
+              onEdit={onEditMessage}
+              onDelete={onDeleteMessage}
+              onReact={onReactMessage}
             />
           );
-        })}
-      </div>
+        }}
+      />
 
-      {/* Floating Scroll to Bottom Button */}
       {showScrollBottomButton && (
-        <div className="absolute bottom-4 right-4 z-20">
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => scrollToBottom(true)}
-            className="shadow-md rounded-full px-3 py-1.5 gap-1.5 text-xs border border-border"
-          >
-            <ChevronDown className="size-4" />
-            <span>New messages</span>
-          </Button>
-        </div>
+        <Button
+          type="button"
+          size="icon"
+          variant="secondary"
+          onClick={() => scrollToBottom(true)}
+          className="absolute bottom-4 right-5 size-9 rounded-full shadow-lg border border-border bg-surface/95 hover:bg-muted z-20 cursor-pointer"
+          aria-label="Scroll to latest messages"
+        >
+          <ChevronDown className="size-4" />
+        </Button>
       )}
     </div>
   );

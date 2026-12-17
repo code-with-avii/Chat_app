@@ -2,7 +2,7 @@
 "use client";
 
 import * as React from "react";
-import { Plus, Send, Smile, UploadCloud } from "lucide-react";
+import { Check, Pencil, Plus, Reply, Send, Smile, UploadCloud, X } from "lucide-react";
 import { toast } from "sonner";
 import { useCloudinaryUpload } from "../hooks/useCloudinaryUpload";
 import { ImagePreview } from "./ImagePreview";
@@ -10,11 +10,28 @@ import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
+interface ReplyingToBanner {
+  messageId: string;
+  senderName: string;
+  text?: string;
+  imageUrl?: string;
+}
+
+interface EditingMessageBanner {
+  messageId: string;
+  text: string;
+}
+
 interface MessageInputProps {
   onSendMessage: (payload: { text?: string; imageUrl?: string }) => void;
   onTyping: () => void;
   onStopTyping: () => void;
   disabled?: boolean;
+  replyingTo?: ReplyingToBanner | null;
+  onCancelReply?: () => void;
+  editingMessage?: EditingMessageBanner | null;
+  onCancelEdit?: () => void;
+  onSaveEdit?: (messageId: string, newText: string) => void;
 }
 
 const COMMON_EMOJIS = ["👍", "❤️", "🔥", "🎉", "😊", "😂", "🚀", "✨"];
@@ -24,8 +41,13 @@ export function MessageInput({
   onTyping,
   onStopTyping,
   disabled = false,
+  replyingTo = null,
+  onCancelReply,
+  editingMessage = null,
+  onCancelEdit,
+  onSaveEdit,
 }: MessageInputProps) {
-  const [text, setText] = React.useState("");
+  const [text, setText] = React.useState(editingMessage?.text ?? "");
   const [stagedPreviewUrl, setStagedPreviewUrl] = React.useState<string | null>(null);
   const [uploadedImageUrl, setUploadedImageUrl] = React.useState<string | null>(null);
   const [isDragging, setIsDragging] = React.useState(false);
@@ -164,6 +186,16 @@ export function MessageInput({
     if (e) e.preventDefault();
     const trimmed = text.trim();
 
+    if (editingMessage) {
+      if (!trimmed) {
+        toast.info("Edited message cannot be empty");
+        return;
+      }
+      onSaveEdit?.(editingMessage.messageId, trimmed);
+      setText("");
+      return;
+    }
+
     if (isUploading) {
       toast.info("Image is still uploading, please wait a moment...");
       return;
@@ -192,14 +224,23 @@ export function MessageInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Escape") {
+      if (editingMessage) {
+        onCancelEdit?.();
+      } else if (replyingTo) {
+        onCancelReply?.();
+      }
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       handleSubmit();
     }
   };
 
-  const isSendDisabled =
-    (!text.trim() && !uploadedImageUrl) || isUploading || disabled;
+  const isSendDisabled = editingMessage
+    ? !text.trim() || disabled
+    : (!text.trim() && !uploadedImageUrl) || isUploading || disabled;
 
   return (
     <footer
@@ -218,8 +259,43 @@ export function MessageInput({
         </div>
       )}
 
+      {/* Reply or Edit Context Banner */}
+      {(editingMessage || replyingTo) && (
+        <div className="max-w-3xl mx-auto mb-2 flex items-center justify-between gap-2 rounded-2xl border border-border/80 bg-surface/95 px-3.5 py-2 text-xs shadow-xs">
+          <div className="flex items-center gap-2 min-w-0">
+            {editingMessage ? (
+              <Pencil className="size-3.5 text-[#2563EB] shrink-0" />
+            ) : (
+              <Reply className="size-3.5 text-[#2563EB] shrink-0" />
+            )}
+            <div className="min-w-0">
+              <p className="font-semibold text-foreground truncate">
+                {editingMessage
+                  ? "Editing message"
+                  : `Replying to ${replyingTo?.senderName}`}
+              </p>
+              <p className="text-muted-foreground truncate">
+                {editingMessage
+                  ? editingMessage.text
+                  : replyingTo?.text || (replyingTo?.imageUrl ? "Photo" : "")}
+              </p>
+            </div>
+          </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className="size-6 rounded-full shrink-0 text-muted-foreground hover:text-foreground"
+            onClick={editingMessage ? onCancelEdit : onCancelReply}
+            aria-label={editingMessage ? "Cancel edit" : "Cancel reply"}
+          >
+            <X className="size-3.5" />
+          </Button>
+        </div>
+      )}
+
       {/* Image Preview & Upload Progress */}
-      {stagedPreviewUrl && (
+      {stagedPreviewUrl && !editingMessage && (
         <div className="max-w-3xl mx-auto mb-2">
           <ImagePreview
             previewUrl={stagedPreviewUrl}
@@ -272,7 +348,7 @@ export function MessageInput({
             size="icon"
             className="size-9 rounded-full shrink-0 text-muted-foreground hover:text-foreground hover:bg-muted cursor-pointer transition-colors"
             onClick={() => fileInputRef.current?.click()}
-            disabled={isUploading || disabled}
+            disabled={isUploading || disabled || Boolean(editingMessage)}
             aria-label="Add attachment"
             title="Add attachment"
           >
@@ -308,7 +384,7 @@ export function MessageInput({
             <Smile className="size-5" />
           </Button>
 
-          {/* Circular #2563EB Send Button */}
+          {/* Circular #2563EB Send / Save Edit Button */}
           <Button
             type="submit"
             size="icon"
@@ -319,9 +395,13 @@ export function MessageInput({
                 ? "bg-muted text-muted-foreground opacity-50 cursor-not-allowed"
                 : "bg-[#2563EB] hover:bg-[#1D4ED8] text-white active:scale-95"
             )}
-            aria-label="Send message"
+            aria-label={editingMessage ? "Save edit" : "Send message"}
           >
-            <Send className="size-4" />
+            {editingMessage ? (
+              <Check className="size-4" />
+            ) : (
+              <Send className="size-4" />
+            )}
           </Button>
         </form>
       </div>

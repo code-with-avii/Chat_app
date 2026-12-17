@@ -3,6 +3,10 @@ import { randomBytes } from "node:crypto";
 import { z } from "zod";
 import { getSession } from "@/lib/session";
 import { connectToDatabase } from "@/lib/db";
+import {
+  createHttpRateLimiter,
+  rateLimitExceededResponse,
+} from "@/lib/http-rate-limit";
 import { Invite } from "@/server/models/Invite";
 import { sendInviteEmail } from "@/lib/email";
 
@@ -11,24 +15,11 @@ const inviteSchema = z.object({
   value: z.string().trim().min(1, "Value is required"),
 });
 
-// Rate limit: 20 invites per day per user
-const userDailyInvites = new Map<string, number[]>();
-
-function checkInviteRateLimit(userId: string): boolean {
-  const now = Date.now();
-  const dayAgo = now - 86_400_000;
-  let timestamps = userDailyInvites.get(userId) || [];
-  timestamps = timestamps.filter((t) => t > dayAgo);
-
-  if (timestamps.length >= 20) {
-    userDailyInvites.set(userId, timestamps);
-    return false;
-  }
-
-  timestamps.push(now);
-  userDailyInvites.set(userId, timestamps);
-  return true;
-}
+// Rate limit: 5 invites/min and 20 invites/day per user (Redis-backed when REDIS_URL is set)
+const inviteRateLimiter = createHttpRateLimiter("relay:http:invites", [
+  { limit: 5, windowMs: 60_000 },
+  { limit: 20, windowMs: 86_400_000 },
+]);
 
 export async function POST(request: NextRequest) {
   try {
@@ -49,10 +40,11 @@ export async function POST(request: NextRequest) {
     const { channel, value } = parsed.data;
     const inviterId = session.user.id;
 
-    if (!checkInviteRateLimit(inviterId)) {
-      return NextResponse.json(
-        { error: "Daily invite limit reached (maximum 20 invites per day)." },
-        { status: 429 }
+    const rateResult = await inviteRateLimiter.check(inviterId);
+    if (!rateResult.allowed) {
+      return rateLimitExceededResponse(
+        rateResult,
+        "Invite rate limit exceeded (maximum 5 per minute and 20 per day)."
       );
     }
 

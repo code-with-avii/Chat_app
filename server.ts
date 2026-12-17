@@ -3,7 +3,9 @@ import { createServer } from "node:http";
 import next from "next";
 import { Server as SocketIOServer } from "socket.io";
 import { connectToDatabase } from "./src/lib/db";
-import { registerSocket } from "./src/server/sockets";
+import { ensureDatabaseIndexes } from "./src/server/models/indexes";
+import { attachRedisAdapter, registerSocket } from "./src/server/sockets";
+import { createGracefulShutdown } from "./src/server/shutdown";
 import { logger } from "./src/lib/logger";
 
 declare global {
@@ -38,6 +40,9 @@ async function main() {
     // Expose io on globalThis for Next.js route handlers
     globalThis.io = io;
 
+    // Attach @socket.io/redis-adapter when REDIS_URL is configured, else in-memory
+    await attachRedisAdapter(io);
+
     // Attach modular socket handlers and middleware
     registerSocket(io);
 
@@ -45,36 +50,29 @@ async function main() {
       logger.info({ port, hostname }, `Server ready on http://${hostname}:${port}`);
     });
 
-    // Initiate MongoDB connection in background
+    // Initiate MongoDB connection in background and ensure indexes
     connectToDatabase()
-      .then(() => {
+      .then(async () => {
         logger.info("Connected to MongoDB.");
+        await ensureDatabaseIndexes();
+        logger.info("Database indexes verified.");
       })
       .catch((err) => {
         logger.warn({ error: err.message }, "Could not connect to MongoDB");
       });
 
-    // Graceful shutdown
-    const handleShutdown = async (signal: string) => {
-      logger.info({ signal }, "Received signal. Starting graceful shutdown...");
+    // Graceful shutdown (SIGTERM & SIGINT)
+    const handleShutdown = createGracefulShutdown({
+      httpServer,
+      io,
+    });
 
-      io.close(() => {
-        logger.info("Socket.IO server closed.");
-      });
-
-      httpServer.close(() => {
-        logger.info("HTTP server closed.");
-        process.exit(0);
-      });
-
-      setTimeout(() => {
-        logger.error("Forcing shutdown after timeout.");
-        process.exit(1);
-      }, 10000).unref();
-    };
-
-    process.on("SIGTERM", () => handleShutdown("SIGTERM"));
-    process.on("SIGINT", () => handleShutdown("SIGINT"));
+    process.on("SIGTERM", () => {
+      void handleShutdown("SIGTERM");
+    });
+    process.on("SIGINT", () => {
+      void handleShutdown("SIGINT");
+    });
   } catch (err) {
     logger.error({ error: (err as Error).message }, "Fatal server startup error");
     process.exit(1);

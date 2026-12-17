@@ -27,6 +27,7 @@ export interface ConversationItem {
     createdAt: string | Date;
   } | null;
   unreadCounts?: Record<string, number>;
+  lastReadMessageIds?: Record<string, string>;
   memberUsers: UserSummary[];
   unreadCount: number;
   createdAt: string | Date;
@@ -244,6 +245,23 @@ const conversationsSlice = createSlice({
         existing.unreadCount = 0;
       }
     },
+    conversationMemberReadUpdated(
+      state,
+      action: PayloadAction<{
+        conversationId: string;
+        userId: string;
+        lastReadMessageId: string;
+      }>
+    ) {
+      const { conversationId, userId, lastReadMessageId } = action.payload;
+      const existing = state.entities[conversationId];
+      if (existing) {
+        if (!existing.lastReadMessageIds) {
+          existing.lastReadMessageIds = {};
+        }
+        existing.lastReadMessageIds[userId] = lastReadMessageId;
+      }
+    },
   },
   extraReducers: (builder) => {
     builder
@@ -274,6 +292,7 @@ export const {
   conversationUpdated,
   incrementUnread,
   resetUnread,
+  conversationMemberReadUpdated,
 } = conversationsSlice.actions;
 
 export const conversationsReducer = conversationsSlice.reducer;

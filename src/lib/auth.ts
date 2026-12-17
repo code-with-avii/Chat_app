@@ -20,6 +20,14 @@ function getMongoClient(): MongoClientWithUri {
   return globalThis._mongoClient;
 }
 
+export async function closeAuthMongoClient(): Promise<void> {
+  if (globalThis._mongoClient) {
+    const client = globalThis._mongoClient;
+    globalThis._mongoClient = undefined;
+    await client.close();
+  }
+}
+
 const db = new Proxy({} as Db, {
   get(_target, prop, receiver) {
     const realDb = getMongoClient().db();

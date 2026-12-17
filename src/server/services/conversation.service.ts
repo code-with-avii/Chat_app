@@ -54,6 +54,7 @@ export interface ConversationWithMembers {
   directKey?: string;
   lastMessage?: ILastMessageSnapshot | null;
   unreadCounts?: Record<string, number> | Map<string, number>;
+  lastReadMessageIds?: Record<string, string> | Map<string, string>;
   memberUsers: UserSummary[];
   unreadCount: number;
   createdAt: Date;
@@ -140,6 +141,7 @@ export async function listConversations(
       directKey: conv.directKey,
       lastMessage: conv.lastMessage || null,
       unreadCounts: conv.unreadCounts,
+      lastReadMessageIds: conv.lastReadMessageIds,
       memberUsers: conv.memberUsers || [],
       unreadCount,
       createdAt: conv.createdAt,

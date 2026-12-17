@@ -9,8 +9,8 @@ import {
 
 interface UseInfiniteMessagesOptions {
   conversationId: string;
-  topSentinelRef: React.RefObject<HTMLDivElement | null>;
-  scrollContainerRef: React.RefObject<HTMLDivElement | null>;
+  topSentinelRef?: React.RefObject<HTMLDivElement | null>;
+  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
 }
 
 export function useInfiniteMessages({
@@ -29,15 +29,39 @@ export function useInfiniteMessages({
 
   // Initial fetch for the conversation
   React.useEffect(() => {
-    if (meta.status === "idle") {
+    if (conversationId && meta.status === "idle") {
       dispatch(fetchMessagesThunk({ conversationId }));
     }
   }, [conversationId, meta.status, dispatch]);
 
-  // Set up top sentinel intersection observer to fetch older messages
+  const loadMore = React.useCallback(async () => {
+    if (
+      !conversationId ||
+      !meta.hasMore ||
+      !meta.nextCursor ||
+      meta.status === "loading" ||
+      isFetchingOlderRef.current
+    ) {
+      return;
+    }
+
+    isFetchingOlderRef.current = true;
+    try {
+      await dispatch(
+        fetchMessagesThunk({
+          conversationId,
+          cursor: meta.nextCursor,
+        })
+      );
+    } finally {
+      isFetchingOlderRef.current = false;
+    }
+  }, [conversationId, meta.hasMore, meta.nextCursor, meta.status, dispatch]);
+
+  // Optional legacy top sentinel intersection observer when not using Virtuoso startReached
   React.useEffect(() => {
-    const sentinel = topSentinelRef.current;
-    const container = scrollContainerRef.current;
+    const sentinel = topSentinelRef?.current;
+    const container = scrollContainerRef?.current;
     if (!sentinel || !container) return;
 
     const observer = new IntersectionObserver(
@@ -51,7 +75,6 @@ export function useInfiniteMessages({
           !isFetchingOlderRef.current
         ) {
           isFetchingOlderRef.current = true;
-          // Capture current scroll positions before loading older messages
           prevScrollHeightRef.current = container.scrollHeight;
           prevScrollTopRef.current = container.scrollTop;
 
@@ -62,7 +85,6 @@ export function useInfiniteMessages({
             })
           );
 
-          // Restore scroll position so content doesn't jump
           requestAnimationFrame(() => {
             if (scrollContainerRef.current) {
               const newScrollHeight = scrollContainerRef.current.scrollHeight;
@@ -91,6 +113,9 @@ export function useInfiniteMessages({
 
   return {
     isLoadingMore: meta.status === "loading" && !!meta.nextCursor,
+    isInitialLoading: meta.status === "loading" && !meta.nextCursor,
     hasMore: meta.hasMore,
+    prependedCount: meta.prependedCount ?? 0,
+    loadMore,
   };
 }

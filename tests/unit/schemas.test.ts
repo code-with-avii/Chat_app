@@ -8,6 +8,13 @@ import {
   createConversationBodySchema,
   defaultDirectBodySchema,
 } from "@/server/schemas/conversation.schemas";
+import {
+  deleteMessagePayloadSchema,
+  editMessagePayloadSchema,
+  markDeliveredPayloadSchema,
+  reactMessagePayloadSchema,
+  resyncMessagesPayloadSchema,
+} from "@/server/schemas/message.schemas";
 
 describe("Socket & API Zod Schemas Validation", () => {
   describe("sendMessagePayloadSchema", () => {
@@ -190,6 +197,139 @@ describe("Socket & API Zod Schemas Validation", () => {
         otherId: "user-999",
       });
       expect(result.success).toBe(true);
+    });
+  });
+
+  describe("clientMessageId & resyncMessagesPayloadSchema", () => {
+    it("accepts clientMessageId without tempId on sendMessagePayloadSchema", () => {
+      const result = sendMessagePayloadSchema.safeParse({
+        clientMessageId: "cli-uuid-123",
+        conversationId: "conv-456",
+        text: "Hello with clientMessageId",
+      });
+      expect(result.success).toBe(true);
+    });
+
+    it("rejects empty or oversized clientMessageId", () => {
+      expect(
+        sendMessagePayloadSchema.safeParse({
+          clientMessageId: "   ",
+          conversationId: "conv-456",
+          text: "Hello",
+        }).success
+      ).toBe(false);
+
+      expect(
+        sendMessagePayloadSchema.safeParse({
+          clientMessageId: "x".repeat(129),
+          conversationId: "conv-456",
+          text: "Hello",
+        }).success
+      ).toBe(false);
+    });
+
+    it("validates resyncMessagesPayloadSchema and rejects empty or oversized lists", () => {
+      expect(
+        resyncMessagesPayloadSchema.safeParse({
+          conversations: [{ conversationId: "conv-1", lastMessageId: "msg-1" }],
+        }).success
+      ).toBe(true);
+
+      expect(
+        resyncMessagesPayloadSchema.safeParse({
+          conversations: [],
+        }).success
+      ).toBe(false);
+
+      expect(
+        resyncMessagesPayloadSchema.safeParse({
+          conversations: [{ conversationId: "   " }],
+        }).success
+      ).toBe(false);
+    });
+
+    it("validates markDeliveredPayloadSchema and markReadPayloadSchema", () => {
+      expect(
+        markDeliveredPayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageIds: ["msg-1", "msg-2"],
+        }).success
+      ).toBe(true);
+
+      expect(
+        markDeliveredPayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageIds: [],
+        }).success
+      ).toBe(false);
+
+      expect(
+        markReadPayloadSchema.safeParse({
+          conversationId: "conv-1",
+          lastReadMessageId: "msg-99",
+        }).success
+      ).toBe(true);
+
+      expect(
+        markReadPayloadSchema.safeParse({
+          conversationId: "conv-1",
+          lastReadMessageId: "   ",
+        }).success
+      ).toBe(false);
+    });
+
+    it("validates editMessagePayloadSchema, deleteMessagePayloadSchema, and reactMessagePayloadSchema", () => {
+      expect(
+        editMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          text: "Edited content",
+        }).success
+      ).toBe(true);
+      expect(
+        editMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          text: "   ",
+        }).success
+      ).toBe(false);
+
+      expect(
+        deleteMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          scope: "me",
+        }).success
+      ).toBe(true);
+      expect(
+        deleteMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          scope: "everyone",
+        }).success
+      ).toBe(true);
+      expect(
+        deleteMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          scope: "all",
+        }).success
+      ).toBe(false);
+
+      expect(
+        reactMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          emoji: "🔥",
+        }).success
+      ).toBe(true);
+      expect(
+        reactMessagePayloadSchema.safeParse({
+          conversationId: "conv-1",
+          messageId: "msg-1",
+          emoji: "bad emoji",
+        }).success
+      ).toBe(false);
     });
   });
 });

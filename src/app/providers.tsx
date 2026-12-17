@@ -16,7 +16,7 @@ function SocketBootstrap() {
 
   React.useEffect(() => {
     if (session?.user) {
-      dispatch(socketConnect());
+      dispatch(socketConnect({ userId: session.user.id }));
     } else if (!isPending && !session?.user) {
       dispatch(socketDisconnect());
     }

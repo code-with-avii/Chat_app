@@ -7,11 +7,19 @@ import { MongoMemoryServer } from "mongodb-memory-server";
 import { registerSocket } from "@/server/sockets";
 import { auth } from "@/lib/auth";
 import { Conversation } from "@/server/models/Conversation";
+import { Message } from "@/server/models/Message";
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
   SendAckResponse,
   PresenceUpdatePayload,
+  ResyncAckResponse,
+  MessageDeliveredPayload,
+  MessageReadPayload,
+  MessageActionAck,
+  MessageEditedEvent,
+  MessageDeletedEvent,
+  MessageReactedEvent,
 } from "@/types/socket-events";
 
 let mongod: MongoMemoryServer;
@@ -30,6 +38,7 @@ beforeAll(async () => {
   const uri = mongod.getUri();
   process.env.MONGODB_URI = uri;
   await mongoose.connect(uri);
+  await Message.syncIndexes();
 
   // Set up mock auth.api.getSession to authenticate test users based on test header
   vi.spyOn(auth.api, "getSession").mockImplementation(async (opts: unknown) => {
@@ -281,6 +290,424 @@ describe("Socket.IO Server Integration Tests", () => {
     clientB.disconnect();
   });
 
+  it("deduplicates retried message:send payloads sharing the same clientMessageId", async () => {
+    const conv = await Conversation.create({
+      members: [userA, userB],
+      isGroup: false,
+    });
+    const convId = conv._id.toString();
+
+    const clientA = createClient("user=userA");
+    const clientB = createClient("user=userB");
+
+    await Promise.all([
+      new Promise<void>((res) => {
+        clientA.on("connect", () => res());
+        clientA.connect();
+      }),
+      new Promise<void>((res) => {
+        clientB.on("connect", () => res());
+        clientB.connect();
+      }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    const receivedByB: string[] = [];
+    clientB.on("message:new", (msg) => {
+      receivedByB.push(msg._id);
+    });
+
+    const clientMessageId = "cli-integration-dedupe-1";
+
+    const ack1 = await new Promise<SendAckResponse>((resolve) => {
+      clientA.emit(
+        "message:send",
+        {
+          clientMessageId,
+          conversationId: convId,
+          text: "No duplicates on retry",
+        },
+        (res) => resolve(res)
+      );
+    });
+
+    const ack2 = await new Promise<SendAckResponse>((resolve) => {
+      clientA.emit(
+        "message:send",
+        {
+          clientMessageId,
+          conversationId: convId,
+          text: "No duplicates on retry",
+        },
+        (res) => resolve(res)
+      );
+    });
+
+    await new Promise((r) => setTimeout(r, 100));
+
+    expect(ack1.success).toBe(true);
+    expect(ack2.success).toBe(true);
+    if (ack1.success && ack2.success) {
+      expect(ack1.message._id).toBe(ack2.message._id);
+      expect(ack2.clientMessageId).toBe(clientMessageId);
+    }
+
+    expect(receivedByB).toHaveLength(1);
+    const dbCount = await Message.countDocuments({ conversationId: conv._id });
+    expect(dbCount).toBe(1);
+
+    clientA.disconnect();
+    clientB.disconnect();
+  });
+
+  it("resyncs missed messages on reconnect using last seen message ID per conversation", async () => {
+    const conv = await Conversation.create({
+      members: [userA, userB],
+      isGroup: false,
+    });
+    const convId = conv._id.toString();
+
+    const initialMsg = await Message.create({
+      conversationId: conv._id,
+      sender: userA,
+      text: "Before disconnect",
+      status: "sent",
+    });
+
+    // User B connects, sees initialMsg, then disconnects
+    const clientB = createClient("user=userB");
+    await new Promise<void>((res) => {
+      clientB.on("connect", () => res());
+      clientB.connect();
+    });
+    clientB.disconnect();
+
+    // While B is offline, A sends two new messages
+    const missed1 = await Message.create({
+      conversationId: conv._id,
+      sender: userA,
+      text: "Missed 1",
+      status: "sent",
+    });
+    const missed2 = await Message.create({
+      conversationId: conv._id,
+      sender: userA,
+      text: "Missed 2",
+      status: "sent",
+    });
+
+    // User B reconnects and sends messages:resync with lastMessageId
+    await new Promise<void>((res) => {
+      clientB.on("connect", () => res());
+      clientB.connect();
+    });
+
+    const resyncRes = await new Promise<ResyncAckResponse>((resolve) => {
+      clientB.emit(
+        "messages:resync",
+        {
+          conversations: [
+            {
+              conversationId: convId,
+              lastMessageId: initialMsg._id.toString(),
+            },
+          ],
+        },
+        (res) => resolve(res)
+      );
+    });
+
+    expect(resyncRes.success).toBe(true);
+    if (resyncRes.success) {
+      expect(resyncRes.results).toHaveLength(1);
+      expect(resyncRes.results[0].conversationId).toBe(convId);
+      expect(resyncRes.results[0].messages.map((m) => m._id)).toEqual([
+        missed1._id.toString(),
+        missed2._id.toString(),
+      ]);
+    }
+
+    clientB.disconnect();
+  });
+
+  it("emits message:delivered on connect/ack and tracks per-user group message:read state", async () => {
+    const groupConv = await Conversation.create({
+      members: [userA, userB, userC],
+      isGroup: true,
+      name: "Project Group",
+      unreadCounts: { [userA]: 0, [userB]: 1, [userC]: 1 },
+    });
+    const convId = groupConv._id.toString();
+
+    const offlineMsg = await Message.create({
+      conversationId: groupConv._id,
+      sender: userA,
+      text: "Sent while B was offline",
+      deliveredTo: [userA],
+      readBy: [userA],
+      status: "sent",
+    });
+
+    const clientA = createClient("user=userA");
+    await new Promise<void>((res) => {
+      clientA.on("connect", () => res());
+      clientA.connect();
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    const deliveredPromise = new Promise<MessageDeliveredPayload>((resolve) => {
+      clientA.on("message:delivered", (payload) => {
+        if (payload.userId === userB) resolve(payload);
+      });
+    });
+
+    // B connects -> server automatically marks offlineMsg delivered to B
+    const clientB = createClient("user=userB");
+    await new Promise<void>((res) => {
+      clientB.on("connect", () => res());
+      clientB.connect();
+    });
+
+    const deliveredEvt = await deliveredPromise;
+    expect(deliveredEvt.conversationId).toBe(convId);
+    expect(deliveredEvt.messageIds).toContain(offlineMsg._id.toString());
+
+    const readEvents: MessageReadPayload[] = [];
+    clientA.on("message:read", (payload) => {
+      if (payload.conversationId === convId) {
+        readEvents.push(payload);
+      }
+    });
+
+    // B reads -> allMembersRead should be false (C has not read yet)
+    clientB.emit("message:read", {
+      conversationId: convId,
+      lastReadMessageId: offlineMsg._id.toString(),
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    expect(readEvents.length).toBeGreaterThanOrEqual(1);
+    const readByB = readEvents.find((e) => e.userId === userB);
+    expect(readByB?.isGroup).toBe(true);
+    expect(readByB?.allMembersRead).toBe(false);
+
+    // C connects and reads -> allMembersRead becomes true
+    const clientC = createClient("user=userC");
+    await new Promise<void>((res) => {
+      clientC.on("connect", () => res());
+      clientC.connect();
+    });
+    await new Promise((r) => setTimeout(r, 100));
+
+    clientC.emit("message:read", {
+      conversationId: convId,
+      lastReadMessageId: offlineMsg._id.toString(),
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const readByC = readEvents.find((e) => e.userId === userC);
+    expect(readByC?.isGroup).toBe(true);
+    expect(readByC?.allMembersRead).toBe(true);
+
+    clientA.disconnect();
+    clientB.disconnect();
+    clientC.disconnect();
+  });
+
+  it("handles replyTo, message:react, message:edit, and message:delete socket actions", async () => {
+    const conv = await Conversation.create({
+      members: [userA, userB],
+      isGroup: false,
+    });
+    const convId = conv._id.toString();
+
+    const clientA = createClient("user=userA");
+    const clientB = createClient("user=userB");
+
+    await Promise.all([
+      new Promise<void>((res) => {
+        clientA.on("connect", () => res());
+        clientA.connect();
+      }),
+      new Promise<void>((res) => {
+        clientB.on("connect", () => res());
+        clientB.connect();
+      }),
+    ]);
+
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Wait slightly so userA has tokens if needed
+    const origAck = await new Promise<SendAckResponse>((resolve) => {
+      clientA.emit(
+        "message:send",
+        {
+          clientMessageId: "cli-act-1",
+          conversationId: convId,
+          text: "Original message",
+        },
+        (res) => resolve(res)
+      );
+    });
+    expect(origAck.success).toBe(true);
+    if (!origAck.success) return;
+    const origId = origAck.message._id;
+
+    // Reply from B -> A
+    const replyAck = await new Promise<SendAckResponse>((resolve) => {
+      clientB.emit(
+        "message:send",
+        {
+          clientMessageId: "cli-act-2",
+          conversationId: convId,
+          text: "Replying to A",
+          replyToMessageId: origId,
+        },
+        (res) => resolve(res)
+      );
+    });
+    expect(replyAck.success).toBe(true);
+    if (replyAck.success) {
+      expect(replyAck.message.replyTo?.messageId).toBe(origId);
+      expect(replyAck.message.replyTo?.text).toBe("Original message");
+    }
+
+    // Reaction from B
+    const reactBroadcast = new Promise<MessageReactedEvent>((resolve) => {
+      clientA.on("message:reacted", (evt) => resolve(evt));
+    });
+    const reactAck = await new Promise<MessageActionAck>((resolve) => {
+      clientB.emit(
+        "message:react",
+        { conversationId: convId, messageId: origId, emoji: "🔥" },
+        (res) => resolve(res)
+      );
+    });
+    expect(reactAck.success).toBe(true);
+    const reactedEvt = await reactBroadcast;
+    expect(reactedEvt.reactions).toEqual([{ emoji: "🔥", userIds: [userB] }]);
+
+    // Unauthorized edit by B fails
+    const badEditAck = await new Promise<MessageActionAck>((resolve) => {
+      clientB.emit(
+        "message:edit",
+        { conversationId: convId, messageId: origId, text: "Hacked" },
+        (res) => resolve(res)
+      );
+    });
+    expect(badEditAck.success).toBe(false);
+
+    // Authorized edit by A broadcasts to B
+    const editBroadcast = new Promise<MessageEditedEvent>((resolve) => {
+      clientB.on("message:edited", (evt) => resolve(evt));
+    });
+    const goodEditAck = await new Promise<MessageActionAck>((resolve) => {
+      clientA.emit(
+        "message:edit",
+        { conversationId: convId, messageId: origId, text: "Edited by A" },
+        (res) => resolve(res)
+      );
+    });
+    expect(goodEditAck.success).toBe(true);
+    const editedEvt = await editBroadcast;
+    expect(editedEvt.text).toBe("Edited by A");
+
+    // Delete for everyone by A broadcasts to B
+    const deleteBroadcast = new Promise<MessageDeletedEvent>((resolve) => {
+      clientB.on("message:deleted", (evt) => resolve(evt));
+    });
+    const delAck = await new Promise<MessageActionAck>((resolve) => {
+      clientA.emit(
+        "message:delete",
+        { conversationId: convId, messageId: origId, scope: "everyone" },
+        (res) => resolve(res)
+      );
+    });
+    expect(delAck.success).toBe(true);
+    const deletedEvt = await deleteBroadcast;
+    expect(deletedEvt.scope).toBe("everyone");
+    expect(deletedEvt.messageId).toBe(origId);
+
+    clientA.disconnect();
+    clientB.disconnect();
+  });
+
+  it("rejects message:send with Cloudinary image outside the sender's upload folder", async () => {
+    const origCloudName = process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
+    process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME = "relay-test-cloud";
+
+    try {
+      const conv = await Conversation.create({
+        members: [userA, userB],
+        isGroup: false,
+      });
+      const convId = conv._id.toString();
+
+      const clientA = createClient("user=userA");
+      await new Promise<void>((res) => {
+        clientA.on("connect", () => res());
+        clientA.connect();
+      });
+
+      // Wait briefly to ensure rate limiter has tokens
+      await new Promise((r) => setTimeout(r, 1100));
+
+      // Attempt to reference userB's upload folder
+      const foreignAck = await new Promise<SendAckResponse>((resolve) => {
+        clientA.emit(
+          "message:send",
+          {
+            clientMessageId: "cli-img-foreign-1",
+            conversationId: convId,
+            imageUrl: `https://res.cloudinary.com/relay-test-cloud/image/upload/v1/chat_app_uploads/${userB}/stolen.jpg`,
+          },
+          (res) => resolve(res)
+        );
+      });
+      expect(foreignAck.success).toBe(false);
+      if (!foreignAck.success) {
+        expect(foreignAck.error).toMatch(/unauthorized upload path/i);
+      }
+
+      // Attempt prefix collision (${userA}99)
+      const prefixAck = await new Promise<SendAckResponse>((resolve) => {
+        clientA.emit(
+          "message:send",
+          {
+            clientMessageId: "cli-img-prefix-1",
+            conversationId: convId,
+            imageUrl: `https://res.cloudinary.com/relay-test-cloud/image/upload/v1/chat_app_uploads/${userA}99/spoof.jpg`,
+          },
+          (res) => resolve(res)
+        );
+      });
+      expect(prefixAck.success).toBe(false);
+
+      // Sender's own upload folder succeeds
+      const ownAck = await new Promise<SendAckResponse>((resolve) => {
+        clientA.emit(
+          "message:send",
+          {
+            clientMessageId: "cli-img-own-1",
+            conversationId: convId,
+            imageUrl: `https://res.cloudinary.com/relay-test-cloud/image/upload/v1/chat_app_uploads/${userA}/photo.jpg`,
+          },
+          (res) => resolve(res)
+        );
+      });
+      expect(ownAck.success).toBe(true);
+
+      clientA.disconnect();
+    } finally {
+      if (origCloudName === undefined) {
+        delete process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME;
+      } else {
+        process.env.NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME = origCloudName;
+      }
+    }
+  });
+
   it("triggers per-socket rate limit when message burst capacity is exceeded", async () => {
     const conv = await Conversation.create({
       members: [userA, userB],
@@ -293,6 +720,9 @@ describe("Socket.IO Server Integration Tests", () => {
       clientA.on("connect", () => res());
       clientA.connect();
     });
+
+    // Wait briefly so userA's token bucket has refilled from prior tests
+    await new Promise((r) => setTimeout(r, 1100));
 
     // Rate limiter capacity is 5 tokens.
     // Send 7 messages immediately in burst without waiting.

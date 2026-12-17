@@ -3,11 +3,14 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { ArrowLeft, MessageSquare, Phone, Video, PanelRight, Users } from "lucide-react";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import { ArrowLeft, ChevronDown, MessageSquare, Phone, Video, PanelRight, Users } from "lucide-react";
 import { useAppDispatch, useAppSelector } from "@/store/hooks";
 import {
+  DEFAULT_VIRTUOSO_START_INDEX,
   selectMessagesForConversation,
   messageOptimisticAdded,
+  messageRetryQueued,
   type UIMessage,
 } from "@/features/messages/messagesSlice";
 import {
@@ -19,11 +22,16 @@ import {
   selectIsOnline,
   selectTypingUsers,
 } from "@/features/presence/presenceSlice";
-import { socketSendMessage } from "@/store/socketMiddleware";
+import {
+  socketDeleteMessage,
+  socketEditMessage,
+  socketReactMessage,
+  socketSendMessage,
+} from "@/store/socketMiddleware";
 import { useTyping } from "../hooks/useTyping";
-import { useAutoScroll } from "../hooks/useAutoScroll";
 import { useMarkRead } from "../hooks/useMarkRead";
 import { useInfiniteMessages } from "../hooks/useInfiniteMessages";
+import { formatMessageDateLabel } from "./MessageList";
 import { MessageBubble } from "./MessageBubble";
 import { MessageInput } from "./MessageInput";
 import { ConversationInfoPanel } from "./ConversationInfoPanel";
@@ -39,12 +47,21 @@ interface ChatThreadProps {
   currentUserId: string;
 }
 
+function createClientMessageId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `cli_${crypto.randomUUID()}`;
+  }
+  return `cli_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function ChatThread({
   conversationId: propConvId,
   currentUserId,
 }: ChatThreadProps) {
   const dispatch = useAppDispatch();
   const [isInfoPanelOpen, setIsInfoPanelOpen] = React.useState(false);
+  const [replyingTo, setReplyingTo] = React.useState<UIMessage | null>(null);
+  const [editingMessage, setEditingMessage] = React.useState<UIMessage | null>(null);
 
   const activeFromStore = useAppSelector(selectActiveConversation);
   const activeConvId = propConvId || activeFromStore?._id || null;
@@ -75,28 +92,52 @@ export function ChatThread({
     conversationId: activeConvId || "",
   });
 
-  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
-  const topSentinelRef = React.useRef<HTMLDivElement>(null);
+  const virtuosoRef = React.useRef<VirtuosoHandle>(null);
+  const [showScrollBottomButton, setShowScrollBottomButton] = React.useState(false);
 
-  // Auto-scroll hook
-  const { scrollToBottom } = useAutoScroll({
-    scrollContainerRef,
-    messages,
-    currentUserId,
-  });
+  const scrollToBottom = React.useCallback((smooth = true) => {
+    virtuosoRef.current?.scrollToIndex({
+      index: "LAST",
+      align: "end",
+      behavior: smooth ? "smooth" : "auto",
+    });
+    setShowScrollBottomButton(false);
+  }, []);
+
+  // Latest persisted server message ID in the open thread for read-receipt watermarks
+  const latestServerMessageId = React.useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (
+        m &&
+        m.deliveryStatus !== "sending" &&
+        m.deliveryStatus !== "failed" &&
+        !m._id.startsWith("temp_") &&
+        !m._id.startsWith("cli_") &&
+        !m._id.startsWith("mock_")
+      ) {
+        return m._id;
+      }
+    }
+    return undefined;
+  }, [messages]);
 
   // Mark read hook
   useMarkRead({
     conversationId: activeConvId || "",
     hasUnread: !!conversation && (conversation.unreadCount || 0) > 0,
+    lastMessageId: latestServerMessageId,
   });
 
   // Infinite messages cursor pagination
-  const { isLoadingMore } = useInfiniteMessages({
+  const { isLoadingMore, hasMore, prependedCount, loadMore } = useInfiniteMessages({
     conversationId: activeConvId || "",
-    topSentinelRef,
-    scrollContainerRef,
   });
+
+  const firstItemIndex = Math.max(
+    0,
+    DEFAULT_VIRTUOSO_START_INDEX - prependedCount
+  );
 
   // Map member user IDs to name/image
   const memberUsersMap = React.useMemo(() => {
@@ -113,14 +154,27 @@ export function ChatThread({
     ({ text, imageUrl }: { text?: string; imageUrl?: string }) => {
       if (!activeConvId) return;
 
-      const tempId = `temp_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const clientMessageId = createClientMessageId();
+      const replyToSnapshot = replyingTo
+        ? {
+            messageId: replyingTo._id,
+            sender: replyingTo.sender,
+            ...(replyingTo.text ? { text: replyingTo.text.slice(0, 200) } : {}),
+            ...(replyingTo.imageUrl ? { imageUrl: replyingTo.imageUrl } : {}),
+          }
+        : undefined;
+
       const optimisticMsg: UIMessage = {
-        _id: tempId,
-        tempId,
+        _id: clientMessageId,
+        tempId: clientMessageId,
+        clientMessageId,
         conversationId: activeConvId,
         sender: currentUserId,
         text,
         imageUrl,
+        ...(replyToSnapshot ? { replyTo: replyToSnapshot } : {}),
+        reactions: [],
+        deliveredTo: [currentUserId],
         readBy: [currentUserId],
         status: "sent",
         deliveryStatus: "sending",
@@ -131,27 +185,91 @@ export function ChatThread({
       dispatch(messageOptimisticAdded(optimisticMsg));
       dispatch(
         socketSendMessage({
-          tempId,
+          tempId: clientMessageId,
+          clientMessageId,
           conversationId: activeConvId,
           text,
           imageUrl,
+          ...(replyingTo ? { replyToMessageId: replyingTo._id } : {}),
         })
       );
+      setReplyingTo(null);
       setTimeout(() => scrollToBottom(true), 50);
     },
-    [activeConvId, currentUserId, dispatch, scrollToBottom]
+    [activeConvId, currentUserId, dispatch, replyingTo, scrollToBottom]
   );
 
   const handleRetryMessage = React.useCallback(
     (failedMessage: UIMessage) => {
       if (!activeConvId) return;
-      const tempId = failedMessage.tempId || failedMessage._id;
+      const clientMessageId =
+        failedMessage.clientMessageId ||
+        failedMessage.tempId ||
+        failedMessage._id;
+      dispatch(messageRetryQueued({ tempId: clientMessageId }));
       dispatch(
         socketSendMessage({
-          tempId,
+          tempId: clientMessageId,
+          clientMessageId,
           conversationId: activeConvId,
           text: failedMessage.text,
           imageUrl: failedMessage.imageUrl,
+          ...(failedMessage.replyTo
+            ? { replyToMessageId: failedMessage.replyTo.messageId }
+            : {}),
+        })
+      );
+    },
+    [activeConvId, dispatch]
+  );
+
+  const handleStartReply = React.useCallback((message: UIMessage) => {
+    setEditingMessage(null);
+    setReplyingTo(message);
+  }, []);
+
+  const handleStartEdit = React.useCallback((message: UIMessage) => {
+    setReplyingTo(null);
+    setEditingMessage(message);
+  }, []);
+
+  const handleSaveEdit = React.useCallback(
+    (messageId: string, newText: string) => {
+      if (!activeConvId) return;
+      dispatch(
+        socketEditMessage({
+          conversationId: activeConvId,
+          messageId,
+          text: newText,
+        })
+      );
+      setEditingMessage(null);
+    },
+    [activeConvId, dispatch]
+  );
+
+  const handleDeleteMessage = React.useCallback(
+    (message: UIMessage, scope: "me" | "everyone") => {
+      if (!activeConvId) return;
+      dispatch(
+        socketDeleteMessage({
+          conversationId: activeConvId,
+          messageId: message._id,
+          scope,
+        })
+      );
+    },
+    [activeConvId, dispatch]
+  );
+
+  const handleToggleReaction = React.useCallback(
+    (message: UIMessage, emoji: string) => {
+      if (!activeConvId) return;
+      dispatch(
+        socketReactMessage({
+          conversationId: activeConvId,
+          messageId: message._id,
+          emoji,
         })
       );
     },
@@ -282,114 +400,178 @@ export function ChatThread({
           </div>
         </header>
 
-        {/* 3. Message List */}
+        {/* 3. Virtualized Message List (react-virtuoso) */}
         <div
-          ref={scrollContainerRef}
-          className="flex-1 overflow-y-auto px-4 py-4 space-y-1 overscroll-contain select-text"
-          tabIndex={0}
+          className="flex-1 relative min-h-0 overflow-hidden flex flex-col"
           aria-label="Message history"
         >
-          {/* Top sentinel for cursor pagination */}
-          <div ref={topSentinelRef} className="h-3 w-full flex items-center justify-center">
-            {isLoadingMore && (
-              <div className="flex items-center gap-1.5 text-xs text-muted-foreground py-2">
-                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce" />
-                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.15s]" />
-                <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.3s]" />
-              </div>
-            )}
-          </div>
+          <Virtuoso
+            key={activeConvId}
+            ref={virtuosoRef}
+            className="flex-1 px-4 py-4 overscroll-contain select-text"
+            data={messages}
+            firstItemIndex={firstItemIndex}
+            initialTopMostItemIndex={Math.max(0, messages.length - 1)}
+            computeItemKey={(_index, message) => message.tempId || message._id}
+            startReached={() => {
+              if (hasMore && !isLoadingMore) {
+                void loadMore();
+              }
+            }}
+            atBottomStateChange={(atBottom) =>
+              setShowScrollBottomButton(!atBottom)
+            }
+            atBottomThreshold={150}
+            followOutput={(isAtBottom) => {
+              const last = messages[messages.length - 1];
+              if (last?.sender === currentUserId) return "smooth";
+              return isAtBottom ? "smooth" : false;
+            }}
+            components={{
+              Header: () =>
+                isLoadingMore ? (
+                  <div className="h-6 w-full flex items-center justify-center gap-1.5 text-xs text-muted-foreground py-2">
+                    <span className="size-1.5 rounded-full bg-primary/70 animate-bounce" />
+                    <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.15s]" />
+                    <span className="size-1.5 rounded-full bg-primary/70 animate-bounce [animation-delay:-0.3s]" />
+                  </div>
+                ) : (
+                  <div className="h-2" />
+                ),
+              Footer: () =>
+                isTyping ? (
+                  <div className="flex items-end gap-2 mt-2 mb-1">
+                    <div className="size-8 shrink-0">
+                      <Avatar className="size-8 rounded-full border border-border/40">
+                        <AvatarFallback className="text-[10px] font-semibold bg-primary/10 text-primary">
+                          {typingUsers[0]?.username?.[0]?.toUpperCase() || "T"}
+                        </AvatarFallback>
+                      </Avatar>
+                    </div>
 
-          {messages.map((message, index) => {
-            const isOwn = message.sender === currentUserId;
-            const prevMessage = messages[index - 1];
-            const nextMessage = messages[index + 1];
+                    <div className="px-4 py-3 bg-[var(--bubble-incoming)] border border-border/60 rounded-2xl rounded-bl-xs shadow-2xs">
+                      <TypingIndicator
+                        usernames={typingUsers.map((u) => u.username)}
+                        showText={false}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="h-2" />
+                ),
+            }}
+            itemContent={(index, message) => {
+              const localIndex = index - firstItemIndex;
+              const isOwn = message.sender === currentUserId;
+              const prevMessage = messages[localIndex - 1];
+              const nextMessage = messages[localIndex + 1];
 
-            // Centered Date Divider logic (Today, Yesterday, etc.)
-            const msgDate = new Date(message.createdAt);
-            const prevDate = prevMessage ? new Date(prevMessage.createdAt) : null;
-            const isDifferentDay = !prevDate || msgDate.toDateString() !== prevDate.toDateString();
+              const msgDate = new Date(message.createdAt);
+              const prevDate = prevMessage
+                ? new Date(prevMessage.createdAt)
+                : null;
+              const isDifferentDay =
+                !prevDate || msgDate.toDateString() !== prevDate.toDateString();
 
-            const isToday = msgDate.toDateString() === new Date().toDateString();
-            const yesterdayDate = new Date();
-            yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-            const isYesterday = msgDate.toDateString() === yesterdayDate.toDateString();
+              const dateLabel = isDifferentDay
+                ? formatMessageDateLabel(msgDate)
+                : undefined;
 
-            const dateLabel = isDifferentDay
-              ? isToday
-                ? "Today"
-                : isYesterday
-                ? "Yesterday"
-                : msgDate.toLocaleDateString([], {
-                    month: "short",
-                    day: "numeric",
-                    year:
-                      msgDate.getFullYear() !== new Date().getFullYear()
-                        ? "numeric"
-                        : undefined,
-                  })
-              : undefined;
+              const isConsecutiveFromSameSender =
+                prevMessage &&
+                prevMessage.sender === message.sender &&
+                !isDifferentDay &&
+                Math.abs(
+                  msgDate.getTime() - new Date(prevMessage.createdAt).getTime()
+                ) <= 60000;
 
-            // Message Grouping: consecutive messages from same sender within 60 seconds
-            const isConsecutiveFromSameSender =
-              prevMessage &&
-              prevMessage.sender === message.sender &&
-              !isDifferentDay &&
-              Math.abs(msgDate.getTime() - new Date(prevMessage.createdAt).getTime()) <= 60000;
+              const isNextFromSameSender =
+                nextMessage &&
+                nextMessage.sender === message.sender &&
+                new Date(nextMessage.createdAt).toDateString() ===
+                  msgDate.toDateString() &&
+                Math.abs(
+                  new Date(nextMessage.createdAt).getTime() - msgDate.getTime()
+                ) <= 60000;
 
-            const isNextFromSameSender =
-              nextMessage &&
-              nextMessage.sender === message.sender &&
-              new Date(nextMessage.createdAt).toDateString() === msgDate.toDateString() &&
-              Math.abs(new Date(nextMessage.createdAt).getTime() - msgDate.getTime()) <= 60000;
+              const showAvatar = !isOwn && !isNextFromSameSender;
 
-            // Avatar shown on the bottom message of an incoming group
-            const showAvatar = !isOwn && !isNextFromSameSender;
+              const senderInfo = memberUsersMap[message.sender];
+              const replySenderName = message.replyTo
+                ? message.replyTo.sender === currentUserId
+                  ? "You"
+                  : memberUsersMap[message.replyTo.sender]?.name || "Member"
+                : undefined;
 
-            const senderInfo = memberUsersMap[message.sender];
-
-            return (
-              <MessageBubble
-                key={message.tempId || message._id}
-                message={message}
-                isOwn={isOwn}
-                showAvatar={showAvatar}
-                isGrouped={Boolean(isConsecutiveFromSameSender)}
-                showDateSeparator={isDifferentDay}
-                dateLabel={dateLabel}
-                senderName={senderInfo?.name}
-                senderImage={senderInfo?.image}
-                onRetry={handleRetryMessage}
-              />
-            );
-          })}
-
-          {/* 3-dot Animated Typing Indicator synced with Socket.IO */}
-          {isTyping && (
-            <div className="flex items-end gap-2 mt-2 mb-1">
-              <div className="size-8 shrink-0">
-                <Avatar className="size-8 rounded-full border border-border/40">
-                  <AvatarFallback className="text-[10px] font-semibold bg-primary/10 text-primary">
-                    {typingUsers[0]?.username?.[0]?.toUpperCase() || "T"}
-                  </AvatarFallback>
-                </Avatar>
-              </div>
-
-              <div className="px-4 py-3 bg-[var(--bubble-incoming)] border border-border/60 rounded-2xl rounded-bl-xs shadow-2xs">
-                <TypingIndicator
-                  usernames={typingUsers.map((u) => u.username)}
-                  showText={false}
+              return (
+                <MessageBubble
+                  message={message}
+                  isOwn={isOwn}
+                  showAvatar={showAvatar}
+                  isGrouped={Boolean(isConsecutiveFromSameSender)}
+                  showDateSeparator={isDifferentDay}
+                  dateLabel={dateLabel}
+                  senderName={senderInfo?.name}
+                  senderImage={senderInfo?.image}
+                  isGroup={conversation.isGroup}
+                  memberCount={conversation.members.length}
+                  memberUsersMap={memberUsersMap}
+                  currentUserId={currentUserId}
+                  replySenderName={replySenderName}
+                  onRetry={handleRetryMessage}
+                  onReply={handleStartReply}
+                  onEdit={handleStartEdit}
+                  onDelete={handleDeleteMessage}
+                  onReact={handleToggleReaction}
                 />
-              </div>
-            </div>
+              );
+            }}
+          />
+
+          {showScrollBottomButton && (
+            <Button
+              type="button"
+              size="icon"
+              variant="secondary"
+              onClick={() => scrollToBottom(true)}
+              className="absolute bottom-4 right-5 size-9 rounded-full shadow-lg border border-border bg-surface/95 hover:bg-muted z-20 cursor-pointer"
+              aria-label="Scroll to latest messages"
+            >
+              <ChevronDown className="size-4" />
+            </Button>
           )}
         </div>
 
         {/* 4. Floating Input Dock */}
         <MessageInput
+          key={editingMessage ? `edit-${editingMessage._id}` : "compose"}
           onSendMessage={handleSendMessage}
           onTyping={handleTyping}
           onStopTyping={stopTyping}
+          replyingTo={
+            replyingTo
+              ? {
+                  messageId: replyingTo._id,
+                  senderName:
+                    replyingTo.sender === currentUserId
+                      ? "You"
+                      : memberUsersMap[replyingTo.sender]?.name || "Member",
+                  text: replyingTo.text,
+                  imageUrl: replyingTo.imageUrl,
+                }
+              : null
+          }
+          onCancelReply={() => setReplyingTo(null)}
+          editingMessage={
+            editingMessage
+              ? {
+                  messageId: editingMessage._id,
+                  text: editingMessage.text || "",
+                }
+              : null
+          }
+          onCancelEdit={() => setEditingMessage(null)}
+          onSaveEdit={handleSaveEdit}
         />
       </div>
 

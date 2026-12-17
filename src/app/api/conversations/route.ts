@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { getSession } from "@/lib/session";
 import {
+  createHttpRateLimiter,
+  rateLimitExceededResponse,
+} from "@/lib/http-rate-limit";
+import {
   listConversations,
   searchUsers,
   getOrCreateDirect,
@@ -110,11 +114,27 @@ export async function GET(request: NextRequest) {
   }
 }
 
+const conversationCreateLimiter = createHttpRateLimiter(
+  "relay:http:conv-create",
+  [
+    { limit: 20, windowMs: 60_000 },
+    { limit: 200, windowMs: 86_400_000 },
+  ]
+);
+
 export async function POST(request: NextRequest) {
   try {
     const session = await getSession();
     if (!session?.user) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    const rateResult = await conversationCreateLimiter.check(session.user.id);
+    if (!rateResult.allowed) {
+      return rateLimitExceededResponse(
+        rateResult,
+        "Too many conversation creation requests. Please slow down."
+      );
     }
 
     const json = await request.json();
