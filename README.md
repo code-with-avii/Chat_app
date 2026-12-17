@@ -20,14 +20,32 @@ You can start editing the page by modifying `app/page.tsx`. The page auto-update
 
 This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
 
-## Learn More
+## Running Tests
 
-To learn more about Next.js, take a look at the following resources:
+Run the Vitest test suite covering the core, riskiest logic:
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+npm test
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### Test Coverage Highlights
+
+- **Services Unit Tests (`tests/unit/services.test.ts`)**:
+  - `createMessage`: Atomically updates parent conversation `lastMessage` snapshot and increments unread counters for recipients.
+  - `getMessages`: Cursor pagination (ensuring no gaps, no duplicate messages, and strictly chronological ordering).
+  - `getOrCreateDirect`: Race-safe concurrent 1-on-1 direct conversation creation guarded by deterministic `directKey`.
+  - `markRead`: Atomically resets user unread count to 0 and updates message status to `read`.
+- **Zod Schema Tests (`tests/unit/schemas.test.ts`)**:
+  - Tests boundary conditions, valid inputs, and rejection of invalid payloads for socket messages (`message:send`, `message:read`, `typing`) and conversation APIs.
+- **Socket.IO Integration Tests (`tests/integration/socket.test.ts`)**:
+  - Real in-memory Socket.IO server & `mongodb-memory-server`:
+    - Unauthenticated handshake connection rejection.
+    - Non-member access and send prevention.
+    - `message:send` immediate ack to sender and room broadcast to peers.
+    - Multi-tab presence tracking (online on first tab connect, offline on last tab disconnect).
+    - Per-socket token bucket rate limit triggers on rapid bursts.
+- **Redux messagesSlice Tests (`tests/unit/messagesSlice.test.ts`)**:
+  - Optimistic send (`deliveryStatus: "sending"`), ack confirmation (`deliveryStatus: "sent"`), echo deduplication, send failure handling, and history prepending with cursor metadata.
 
 ## Deploy on Vercel
 
